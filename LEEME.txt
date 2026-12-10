@@ -1,0 +1,25 @@
+GOLSTATS PY — BASE AUTOMÁTICA CON ALERTAS PUSH
+
+Incluye PWA, Worker programado, Cloudflare D1, suscripciones push y modelo estadístico Poisson sencillo. Ejecuta el informe a las 06:00 de Paraguay (09:00 UTC). Filtra Más de 2.5 goles con estimación >=60%, usando al menos cuatro partidos recientes como local/visitante por equipo.
+
+IMPORTANTE: esto es código listo para configurar y desplegar; NO está publicado ni enviará alertas hasta completar los pasos de instalación, claves y permisos. Requiere una PC para el primer despliegue, cuenta Cloudflare y autorización de notificaciones en Android.
+
+PASOS
+1. Instalar Node.js en una PC y descomprimir el ZIP.
+2. Abrir terminal en la carpeta y ejecutar: npm install
+3. Ejecutar: npx wrangler login
+4. Crear D1: npx wrangler d1 create golstats-db
+5. Copiar el database_id que devuelve el comando y reemplazar REEMPLAZAR_CON_ID_DE_D1 en wrangler.toml.
+6. Crear tablas: npx wrangler d1 execute golstats-db --remote --file=./schema.sql
+7. Generar claves push: npx web-push generate-vapid-keys
+8. Guardar valores de forma privada: npx wrangler secret put VAPID_PUBLIC_KEY y npx wrangler secret put VAPID_PRIVATE_KEY. Pegar la clave correspondiente cuando el terminal lo pida. No publicar ni compartir la privada.
+9. (Opcional) Configurar asunto: npx wrangler secret put VAPID_SUBJECT y escribir mailto:tu-correo.
+10. Desplegar: npx wrangler deploy
+11. Abrir la URL workers.dev que entrega Cloudflare en Chrome Android y pulsar “Activar alertas en este celular”. Aceptar permisos.
+12. La ejecución automática diaria se programa en wrangler.toml. El primer informe aparecerá tras el primer ciclo programado.
+
+FUENTE Y LÍMITES
+Fuente: https://github.com/oladeeayo/open-matchday. Ofrece CSV para múltiples ligas y se actualiza diariamente, no en vivo. Revisar su DISCLAIMER/licencia antes de publicar o monetizar.
+El motor actual es preliminar: estima Más de 2.5 con promedios de goles recientes; no usa xG, lesiones, alineaciones ni cuotas reales. “Cuota justa” es 1/probabilidad estimada, no cuota ofrecida por una casa. El 60% no garantiza aciertos. El seguimiento automático de resultados individuales y otros mercados quedan para una siguiente versión.
+
+SEGURIDAD: no compartas contraseñas, tokens ni claves VAPID privadas por chat o WhatsApp. No hay apuestas reales: solo análisis y picks virtuales.

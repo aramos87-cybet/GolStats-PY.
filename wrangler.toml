@@ -1,0 +1,13 @@
+name = "golstats-py"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+[assets]
+directory = "./public"
+binding = "ASSETS"
+[[d1_databases]]
+binding = "DB"
+database_name = "golstats-db"
+database_id = "REEMPLAZAR_CON_ID_DE_D1"
+[triggers]
+# 09:00 UTC = 06:00 Paraguay
+crons = ["0 9 * * *"]
