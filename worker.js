@@ -122,16 +122,19 @@ const pyDay = () =>
     day: '2-digit'
   }).format(new Date());
 
+
 const getLastDay = (day) => {
   const endDate = new Date(`${day}T12:00:00Z`);
   endDate.setUTCDate(endDate.getUTCDate() + 6);
   return endDate.toISOString().slice(0, 10);
 };
+
 async function build(env) {
   const day = pyDay();
   const lastDay = getLastDay(day);
   const fixtures = [];
   const picks = [];
+
   for (const [league, folder] of LEAGUES) {
     try {
       const [fx, rs] = await Promise.all([
