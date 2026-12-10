@@ -14,3 +14,7 @@ database_id = "3e386d37-09b3-4e17-838f-9deedf88a6ee"
 
 [triggers]
 crons = ["0 9 * * *"]
+
+[observability.logs]
+enabled = true
+invocation_logs = true
