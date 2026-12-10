@@ -138,7 +138,7 @@ async function build(env) {
         csv(folder, 'results')
       ]);
 
-      for (const f of fx.filter(x => x.date >= day && x.date <= lastDay)) {
+for (const f of fx.filter(x => x.date >= day && x.date <= lastDay)) {
         fixtures.push({ league, ...f });
 
         const model = predict(f.home, f.away, rs);
