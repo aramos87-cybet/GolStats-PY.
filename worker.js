@@ -114,13 +114,18 @@ function predict(home, away, results) {
 }
 
 const pyDay = () =>
+  const lastDay = getLastDay(day);
   new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/Asuncion',
     year: 'numeric',
     month: '2-digit',
     day: '2-digit'
   }).format(new Date());
-
+const getLastDay = (day) => {
+  const endDate = new Date(`${day}T12:00:00Z`);
+  endDate.setUTCDate(endDate.getUTCDate() + 6);
+  return endDate.toISOString().slice(0, 10);
+};
 async function build(env) {
   const day = pyDay();
   const fixtures = [];
@@ -133,7 +138,7 @@ async function build(env) {
         csv(folder, 'results')
       ]);
 
-      for (const f of fx.filter(x => x.date === day)) {
+      for (const f of fx.filter(x => x.date >= day && x.date <= lastDay)) {
         fixtures.push({ league, ...f });
 
         const model = predict(f.home, f.away, rs);
