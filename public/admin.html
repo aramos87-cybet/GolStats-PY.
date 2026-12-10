@@ -1,1 +1,53 @@
 
+
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GolStats PY - Administración</title>
+</head>
+<body>
+  <h2>GolStats PY</h2>
+  <p>Ejecutar análisis manual</p>
+
+  <input
+    id="token"
+    type="password"
+    placeholder="Clave ADMIN_TOKEN"
+    autocomplete="off"
+  >
+
+  <button id="run">Generar análisis</button>
+
+  <pre id="result">Esperando...</pre>
+
+  <script>
+    document.getElementById('run').onclick = async () => {
+      const token = document.getElementById('token').value;
+      const result = document.getElementById('result');
+
+      if (!token) {
+        result.textContent = 'Ingresá tu clave.';
+        return;
+      }
+
+      result.textContent = 'Generando análisis...';
+
+      try {
+        const response = await fetch('/api/run', {
+          method: 'POST',
+          headers: {
+            'Authorization': 'Bearer ' + token
+          }
+        });
+
+        const data = await response.text();
+        result.textContent = 'Estado: ' + response.status + '\n' + data;
+      } catch (error) {
+        result.textContent = 'Error: ' + error.message;
+      }
+    };
+  </script>
+</body>
+</html>
