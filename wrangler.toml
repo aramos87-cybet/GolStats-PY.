@@ -7,7 +7,7 @@ binding = "ASSETS"
 [[d1_databases]]
 binding = "DB"
 database_name = "golstats-db"
-database_id = "REEMPLAZAR_CON_ID_DE_D1"
+database_id = "3e386d37-09b3-4e17-838f-9deedf88a6ee
 [triggers]
 # 09:00 UTC = 06:00 Paraguay
 crons = ["0 9 * * *"]
