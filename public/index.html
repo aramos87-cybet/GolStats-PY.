@@ -16,7 +16,7 @@ h1{margin:0;font-size:25px}
 p{color:#aab9cc}
 .card{background:#121e30;border:1px solid #2a3b52;border-radius:14px;padding:15px;margin:14px 0}
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-button{border:0;border-radius:9px;padding:12px 15px;background:#25c78a;color:#052016;font-weight:750}
+button{border:0;border-radius:9px;padding:12px 15px;background:#25c78a;color:#052016;font-weight:750;cursor:pointer}
 .alt{background:#293c56;color:#edf4ff;border:1px solid #405675}
 .muted{color:#aab9cc;font-size:13px}
 .pill{font-size:12px;background:#203d35;color:#8af0c5;padding:5px 8px;border-radius:20px}
@@ -26,6 +26,10 @@ button{border:0;border-radius:9px;padding:12px 15px;background:#25c78a;color:#05
 .section-title{font-size:18px;margin:8px 0}
 .safe{border-left:3px solid #25c78a;padding-left:12px}
 .risk{border-left:3px solid #e4b84b;padding-left:12px}
+.pick{width:100%;text-align:left;margin-top:9px;background:#293c56;color:#edf4ff;border:1px solid #405675}
+.pick.selected{background:#174b3b;border:1px solid #25c78a;color:#a5f5d5}
+#slip{position:sticky;bottom:8px;background:#18283d;border:1px solid #25c78a;box-shadow:0 4px 20px #0008}
+.big{font-size:24px;font-weight:800;color:#8af0c5}
 </style>
 </head>
 <body>
@@ -36,6 +40,7 @@ button{border:0;border-radius:9px;padding:12px 15px;background:#25c78a;color:#05
 </div>
 </header>
 <main class="wrap">
+
 <section class="card">
 <div class="row" style="justify-content:space-between">
 <h2>Panel diario</h2>
@@ -43,18 +48,34 @@ button{border:0;border-radius:9px;padding:12px 15px;background:#25c78a;color:#05
 </div>
 <div class="row">
 <button id="refresh">Actualizar análisis</button>
-<button class="alt" id="notify">Activar alertas en este celular</button>
+<button class="alt" id="notify">Activar alertas</button>
 </div>
-<p id="message" class="muted">Consultando el servidor…</p>
-
+<p id="message" class="muted">Consultando servidor…</p>
 <div class="safe">
-<h3 class="section-title">🟢 Apuesta conservadora · 70% o más</h3>
-<div id="conservative" class="muted">Cargando selecciones…</div>
+<h3 class="section-title">🟢 Conservadoras · 70% o más</h3>
+<div id="conservative" class="muted">Cargando…</div>
 </div>
-
 <div class="risk" style="margin-top:20px">
-<h3 class="section-title">🟠 Apuesta de mayor riesgo · 60% a 69%</h3>
-<div id="risky" class="muted">Cargando selecciones…</div>
+<h3 class="section-title">🟠 Mayor riesgo · 60% a 69%</h3>
+<div id="risky" class="muted">Cargando…</div>
+</div>
+</section>
+
+<section class="card">
+<h2>🎯 Armar combinación virtual</h2>
+<p class="muted">Elegí los partidos que quieras combinar. Tocá nuevamente para desmarcarlos.</p>
+<div id="slip">
+<div class="row" style="justify-content:space-between">
+<b>Mi combinación</b>
+<span class="pill" id="count">0 partidos</span>
+</div>
+<div id="selection" class="muted">Todavía no seleccionaste partidos.</div>
+<div id="combined" style="margin-top:10px"></div>
+<div class="row">
+<button id="clear" class="alt">Limpiar selección</button>
+<button id="save">Guardar combinación</button>
+</div>
+<p class="muted">Combinación exclusivamente virtual. Las cuotas son teóricas, no cuotas reales.</p>
 </div>
 </section>
 
@@ -71,17 +92,58 @@ button{border:0;border-radius:9px;padding:12px 15px;background:#25c78a;color:#05
 <section class="card">
 <h3>Metodología y límites</h3>
 <p class="muted">Estimación Poisson sencilla basada en los últimos partidos como local y visitante. No incluye xG, lesiones, alineaciones ni cuotas reales. Se exigen al menos cuatro partidos recientes por equipo.</p>
-<div class="warn">Alertas exclusivamente virtuales. La fuente se actualiza diariamente, no en vivo. Las probabilidades son estimaciones del modelo y no garantías de resultado.</div>
+<div class="warn">Alertas exclusivamente virtuales. Las probabilidades son estimaciones del modelo y no garantías de resultado.</div>
 </section>
 </main>
 
 <script>
 const $=x=>document.getElementById(x);
+let selected=new Map();
+let allPicks=[];
 
 function esc(s){
 return String(s??'').replace(/[&<>"']/g,c=>({
 '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
 }[c]));
+}
+
+function key(p){
+return [p.league,p.date,p.home,p.away].join('|');
+}
+
+function togglePick(p){
+const k=key(p);
+if(selected.has(k)) selected.delete(k);
+else selected.set(k,p);
+renderSelection();
+renderPicks(allPicks);
+}
+
+function renderSelection(){
+const list=[...selected.values()];
+$('count').textContent=list.length+' partidos';
+
+if(!list.length){
+$('selection').textContent='Todavía no seleccionaste partidos.';
+$('combined').innerHTML='';
+return;
+}
+
+$('selection').innerHTML=list.map(p=>
+`<div class="item">${esc(p.home)} vs ${esc(p.away)} · ${esc(p.over25)}%</div>`
+).join('');
+
+const probability=list.reduce((v,p)=>v*(Number(p.over25)/100),1);
+const fairOdds=1/probability;
+let risk=probability>=0.50?'Moderado':probability>=0.25?'Alto':'Muy alto';
+
+$('combined').innerHTML=`
+<div class="item">
+<div class="muted">Probabilidad combinada teórica</div>
+<div class="big">${(probability*100).toFixed(2)}%</div>
+<div class="muted">Cuota justa combinada estimada: ${fairOdds.toFixed(2)}</div>
+<div class="muted">Riesgo estimado: ${risk}</div>
+</div>`;
 }
 
 function renderPicks(picks){
@@ -93,12 +155,16 @@ const conservative=valid.filter(p=>Number(p.over25)>=70);
 const risky=valid.filter(p=>Number(p.over25)>=60&&Number(p.over25)<=69);
 
 function card(p){
+const chosen=selected.has(key(p));
 return `<div class="item">
 <b>${esc(p.home)} vs ${esc(p.away)}</b>
 <div class="muted">${esc(p.league)} · ${esc(p.date)} ${esc(p.time||'')}</div>
 <b>Más de 2.5 goles: ${esc(p.over25)}%</b>
-<div class="muted">Cuota justa teórica: ${esc(p.fairOdds??'No disponible')} · no es cuota de mercado</div>
+<div class="muted">Cuota justa teórica: ${esc(p.fairOdds??'No disponible')}</div>
 <div class="muted">Muestra: ${esc(p.samplesHome??'—')} local / ${esc(p.samplesAway??'—')} visitante</div>
+<button class="pick ${chosen?'selected':''}" data-key="${esc(key(p))}">
+${chosen?'✓ Seleccionado':'＋ Seleccionar partido'}
+</button>
 </div>`;
 }
 
@@ -109,6 +175,13 @@ $('conservative').innerHTML=conservative.length
 $('risky').innerHTML=risky.length
 ?risky.map(card).join('')
 :'<p>No hay selecciones entre el 60% y el 69%.</p>';
+
+document.querySelectorAll('.pick').forEach(btn=>{
+btn.onclick=()=>{
+const p=allPicks.find(x=>key(x)===btn.dataset.key);
+if(p)togglePick(p);
+};
+});
 }
 
 async function load(){
@@ -120,26 +193,45 @@ let d=await r.json();
 $('state').textContent='Servidor conectado';
 $('message').textContent=d.generatedAt
 ?'Último análisis: '+new Date(d.generatedAt).toLocaleString('es-PY')
-:'Esperando el primer análisis programado';
+:'Esperando análisis programado';
 
-renderPicks(d.picks);
+allPicks=Array.isArray(d.picks)?d.picks:[];
+renderPicks(allPicks);
 
 $('fixtures').innerHTML=d.fixtures?.length
 ?d.fixtures.map(f=>`<div class="item">
 <b>${esc(f.home)} vs ${esc(f.away)}</b>
 <div class="muted">${esc(f.league)} · ${esc(f.date)} ${esc(f.time||'')}</div>
 </div>`).join('')
-:'No hay partidos publicados para hoy en las ligas consultadas.';
+:'No hay partidos publicados.';
 
 $('history').innerHTML=d.history?.length
 ?d.history.map(h=>`<div class="item">${esc(h.day)} · ${esc(h.message)}</div>`).join('')
 :'Todavía no hay alertas.';
-
 }catch(e){
 $('state').textContent='Sin conexión';
 $('message').textContent=e.message+'; intentá nuevamente.';
 }
 }
+
+$('clear').onclick=()=>{
+selected.clear();
+renderSelection();
+renderPicks(allPicks);
+};
+
+$('save').onclick=()=>{
+if(!selected.size){
+alert('Primero seleccioná al menos un partido.');
+return;
+}
+const data=[...selected.values()].map(p=>p.home+' vs '+p.away+' ('+p.over25+'%)').join('\n');
+const probability=[...selected.values()].reduce((v,p)=>v*Number(p.over25)/100,1);
+alert('Combinación virtual preparada:\n\n'+data+'\n\nProbabilidad teórica: '+(probability*100).toFixed(2)+'%\nCuota justa: '+(1/probability).toFixed(2));
+};
+
+$('refresh').onclick=load;
+$('notify').onclick=subscribe;
 
 function decodeKey(s){
 let p='='.repeat((4-s.length%4)%4);
@@ -151,40 +243,27 @@ async function subscribe(){
 try{
 if(!('serviceWorker'in navigator)||!('PushManager'in window))
 throw Error('Este navegador no admite notificaciones push.');
-
 let reg=await navigator.serviceWorker.register('/sw.js');
 let cfg=await(await fetch('/api/config')).json();
-
-if(!cfg.vapidPublicKey)
-throw Error('El servidor aún no configuró las notificaciones.');
-
+if(!cfg.vapidPublicKey)throw Error('El servidor aún no configuró las notificaciones.');
 if(await Notification.requestPermission()!=='granted')
-throw Error('No se autorizó el permiso de notificaciones.');
-
+throw Error('No se autorizó el permiso.');
 let s=await reg.pushManager.subscribe({
 userVisibleOnly:true,
 applicationServerKey:decodeKey(cfg.vapidPublicKey)
 });
-
 let r=await fetch('/api/subscribe',{
 method:'POST',
 headers:{'content-type':'application/json'},
 body:JSON.stringify(s)
 });
-
-if(!r.ok)throw Error('No se pudo registrar este dispositivo.');
-
-$('message').textContent='Alertas activadas en este celular.';
-}catch(e){
-$('message').textContent=e.message;
-}
+if(!r.ok)throw Error('No se pudo registrar el dispositivo.');
+$('message').textContent='Alertas activadas.';
+}catch(e){$('message').textContent=e.message;}
 }
 
-$('refresh').onclick=load;
-$('notify').onclick=subscribe;
 load();
 setInterval(load,300000);
-
 if('serviceWorker'in navigator)
 navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script>
