@@ -17,17 +17,13 @@ const BASE = 'https://raw.githubusercontent.com/oladeeayo/open-matchday/master/d
 
 function parseCSV(s) {
   let a = [], r = [], v = '', q = false;
-
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
-
     if (c === '"') {
       if (q && s[i + 1] === '"') {
         v += '"';
         i++;
-      } else {
-        q = !q;
-      }
+      } else q = !q;
     } else if (c === ',' && !q) {
       r.push(v);
       v = '';
@@ -37,14 +33,10 @@ function parseCSV(s) {
       if (r.some(x => x !== '')) a.push(r);
       r = [];
       v = '';
-    } else {
-      v += c;
-    }
+    } else v += c;
   }
-
   r.push(v);
   if (r.some(x => x !== '')) a.push(r);
-
   const h = a.shift() || [];
   return a.map(x =>
     Object.fromEntries(h.map((k, i) => [k, x[i] ?? '']))
@@ -52,12 +44,8 @@ function parseCSV(s) {
 }
 
 async function csv(folder, type) {
-  const response = await fetch(
-    `${BASE}${folder}/${type}_2627.csv`
-  );
-
+  const response = await fetch(`${BASE}${folder}/${type}_2627.csv`);
   if (!response.ok) throw new Error('CSV no disponible');
-
   return parseCSV(await response.text());
 }
 
@@ -95,12 +83,9 @@ function predict(home, away, results) {
   ));
 
   let under = 0;
-
   for (let i = 0; i <= 8; i++) {
     for (let j = 0; j <= 8; j++) {
-      if (i + j <= 2) {
-        under += pois(i, lh) * pois(j, la);
-      }
+      if (i + j <= 2) under += pois(i, lh) * pois(j, la);
     }
   }
 
@@ -113,7 +98,6 @@ function predict(home, away, results) {
   };
 }
 
-
 const pyDay = () =>
   new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/Asuncion',
@@ -122,14 +106,143 @@ const pyDay = () =>
     day: '2-digit'
   }).format(new Date());
 
-
-const getLastDay = (day) => {
-  const endDate = new Date(`${day}T12:00:00Z`);
-  endDate.setUTCDate(endDate.getUTCDate() + 6);
-  return endDate.toISOString().slice(0, 10);
+const getLastDay = day => {
+  const d = new Date(`${day}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 6);
+  return d.toISOString().slice(0, 10);
 };
 
+async function ensureTables(env) {
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS predictions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      match_key TEXT NOT NULL UNIQUE,
+      day TEXT NOT NULL,
+      league TEXT NOT NULL,
+      match_date TEXT NOT NULL,
+      home TEXT NOT NULL,
+      away TEXT NOT NULL,
+      over25 INTEGER NOT NULL,
+      fair_odds TEXT,
+      category TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      goals_home INTEGER,
+      goals_away INTEGER,
+      created_at TEXT NOT NULL,
+      settled_at TEXT
+    )
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE INDEX IF NOT EXISTS idx_predictions_status
+    ON predictions(status)
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE INDEX IF NOT EXISTS idx_predictions_category
+    ON predictions(category)
+  `).run();
+}
+
+function matchKey(league, date, home, away) {
+  return `${league}|${date}|${home}|${away}`;
+}
+
+async function savePrediction(env, p, day) {
+  const category = Number(p.over25) >= 70
+    ? 'conservadora'
+    : 'mayor_riesgo';
+
+  await env.DB.prepare(`
+    INSERT OR IGNORE INTO predictions
+    (match_key,day,league,match_date,home,away,over25,
+     fair_odds,category,status,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,'pending',?)
+  `).bind(
+    matchKey(p.league, p.date, p.home, p.away),
+    day,
+    p.league,
+    p.date,
+    p.home,
+    p.away,
+    p.over25,
+    p.fairOdds,
+    category,
+    new Date().toISOString()
+  ).run();
+}
+
+async function settlePredictions(env, league, results) {
+  const pending = await env.DB.prepare(`
+    SELECT id,match_date,home,away
+    FROM predictions
+    WHERE league = ? AND status = 'pending'
+  `).bind(league).all();
+
+  for (const p of pending.results || []) {
+    const result = results.find(x =>
+      x.date === p.match_date &&
+      x.home === p.home &&
+      x.away === p.away &&
+      x.ft_home !== '' &&
+      x.ft_away !== '' &&
+      Number.isFinite(Number(x.ft_home)) &&
+      Number.isFinite(Number(x.ft_away))
+    );
+
+    if (!result) continue;
+
+    const gh = Number(result.ft_home);
+    const ga = Number(result.ft_away);
+    const status = gh + ga >= 3 ? 'acertado' : 'fallado';
+
+    await env.DB.prepare(`
+      UPDATE predictions
+      SET status = ?, goals_home = ?, goals_away = ?, settled_at = ?
+      WHERE id = ? AND status = 'pending'
+    `).bind(
+      status,
+      gh,
+      ga,
+      new Date().toISOString(),
+      p.id
+    ).run();
+  }
+}
+
+async function getPerformance(env) {
+  const result = await env.DB.prepare(`
+    SELECT category,status,COUNT(*) AS total
+    FROM predictions
+    GROUP BY category,status
+  `).all();
+
+  const stats = {
+    conservadora: { acertados: 0, fallados: 0, pendientes: 0, porcentaje: null },
+    mayor_riesgo: { acertados: 0, fallados: 0, pendientes: 0, porcentaje: null }
+  };
+
+  for (const row of result.results || []) {
+    const s = stats[row.category];
+    if (s && Object.hasOwn(s, row.status)) {
+      s[row.status] = row.total;
+    }
+  }
+
+  for (const s of Object.values(stats)) {
+    const evaluados = s.acertados + s.fallados;
+    s.porcentaje = evaluados
+      ? Math.round(s.acertados / evaluados * 100)
+      : null;
+    s.evaluados = evaluados;
+  }
+
+  return stats;
+}
+
 async function build(env) {
+  await ensureTables(env);
+
   const day = pyDay();
   const lastDay = getLastDay(day);
   const fixtures = [];
@@ -142,18 +255,25 @@ async function build(env) {
         csv(folder, 'results')
       ]);
 
-for (const f of fx.filter(x => x.date >= day && x.date <= lastDay)) {
+      await settlePredictions(env, league, rs);
+
+      for (const f of fx.filter(x =>
+        x.date >= day && x.date <= lastDay
+      )) {
         fixtures.push({ league, ...f });
 
         const model = predict(f.home, f.away, rs);
 
         if (model && model.over25 >= 60) {
-          picks.push({
+          const p = {
             league,
             ...f,
             ...model,
             fairOdds: (100 / model.over25).toFixed(2)
-          });
+          };
+
+          picks.push(p);
+          await savePrediction(env, p, day);
         }
       }
     } catch (error) {
@@ -191,6 +311,33 @@ for (const f of fx.filter(x => x.date >= day && x.date <= lastDay)) {
   return report;
 }
 
+async function dashboardData(env, day) {
+  const report = await env.DB.prepare(
+    'SELECT body FROM reports WHERE day = ?'
+  ).bind(day).first();
+
+  const history = await env.DB.prepare(
+    'SELECT day,message FROM alerts ORDER BY id DESC LIMIT 7'
+  ).all();
+
+  const predictions = await env.DB.prepare(`
+    SELECT league,match_date,home,away,over25,category,
+           status,goals_home,goals_away
+    FROM predictions
+    ORDER BY match_date DESC, id DESC
+    LIMIT 50
+  `).all();
+
+  return {
+    ...(report
+      ? JSON.parse(report.body)
+      : { day, fixtures: [], picks: [], generatedAt: null }),
+    history: history.results || [],
+    performance: await getPerformance(env),
+    predictionHistory: predictions.results || []
+  };
+}
+
 export default {
   async fetch(req, env) {
     const u = new URL(req.url);
@@ -211,27 +358,13 @@ export default {
     }
 
     if (u.pathname === '/api/today') {
-      const day = pyDay();
+      await ensureTables(env);
+      return Response.json(await dashboardData(env, pyDay()));
+    }
 
-      const report = await env.DB.prepare(
-        'SELECT body FROM reports WHERE day = ?'
-      ).bind(day).first();
-
-      const history = await env.DB.prepare(
-        'SELECT day,message FROM alerts ORDER BY id DESC LIMIT 7'
-      ).all();
-
-      return Response.json({
-        ...(report
-          ? JSON.parse(report.body)
-          : {
-              day,
-              fixtures: [],
-              picks: [],
-              generatedAt: null
-            }),
-        history: history.results || []
-      });
+    if (u.pathname === '/api/performance') {
+      await ensureTables(env);
+      return Response.json(await getPerformance(env));
     }
 
     if (u.pathname === '/api/run' && req.method === 'POST') {
