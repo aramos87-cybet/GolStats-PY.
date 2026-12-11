@@ -1,5 +1,192 @@
-<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101827"><link rel="manifest" href="/manifest.webmanifest"><title>GolStats PY</title><style>
-*{box-sizing:border-box}body{margin:0;background:#0b1220;color:#edf4ff;font:15px system-ui}header{padding:20px;background:#101827;border-bottom:1px solid #2a3b52}.wrap{max-width:940px;margin:auto;padding:16px}h1{margin:0;font-size:25px}p{color:#aab9cc}.card{background:#121e30;border:1px solid #2a3b52;border-radius:14px;padding:15px;margin:14px 0}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}button{border:0;border-radius:9px;padding:12px 15px;background:#25c78a;color:#052016;font-weight:750}.alt{background:#293c56;color:#edf4ff;border:1px solid #405675}.muted{color:#aab9cc;font-size:13px}.pill{font-size:12px;background:#203d35;color:#8af0c5;padding:5px 8px;border-radius:20px}.item{padding:12px 0;border-bottom:1px solid #2a3b52}.item:last-child{border:0}.warn{padding:12px;background:#292313;color:#f2dda2;border-left:3px solid #e4b84b;border-radius:7px}
-</style></head><body><header><div class="wrap"><h1>⚽ GolStats PY</h1><p>Motor independiente de análisis · Paraguay</p></div></header><main class="wrap"><section class="card"><div class="row" style="justify-content:space-between"><h2>Panel diario</h2><span class="pill" id="state">Conectando…</span></div><div class="row"><button id="refresh">Actualizar análisis</button><button class="alt" id="notify">Activar alertas en este celular</button></div><p id="message" class="muted">Consultando el servidor…</p><div id="picks"></div></section><section class="card"><h2>Partidos encontrados</h2><div id="fixtures" class="muted">Cargando…</div></section><section class="card"><h2>Historial de alertas</h2><div id="history" class="muted">Sin alertas registradas.</div></section><section class="card"><h3>Metodología y límites</h3><p class="muted">Estimación Poisson sencilla basada en los últimos partidos como local y visitante. No incluye xG, lesiones, alineaciones ni cuotas reales. Se exigen al menos cuatro partidos recientes por equipo.</p><div class="warn">Alertas exclusivamente virtuales. La fuente se actualiza diariamente, no en vivo. Si faltan datos suficientes, no se recomienda una selección.</div></section></main><script>
-const $=x=>document.getElementById(x);function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}async function load(){try{let r=await fetch('/api/today');if(!r.ok)throw Error('Servidor no disponible');let d=await r.json();$('state').textContent='Servidor conectado';$('message').textContent=d.generatedAt?'Último análisis: '+new Date(d.generatedAt).toLocaleString('es-PY'):'Esperando el primer análisis programado';$('picks').innerHTML=d.picks?.length?d.picks.map(p=>`<div class="item"><b>${esc(p.home)} vs ${esc(p.away)}</b><div class="muted">${esc(p.league)} · ${esc(p.date)} ${esc(p.time||'')}</div><b>Más de 2.5: ${p.over25}%</b><div class="muted">Cuota justa teórica: ${p.fairOdds} · no es cuota de mercado</div></div>`).join(''):'<p>No hay apuesta recomendada con el filtro y los datos disponibles.</p>';$('fixtures').innerHTML=d.fixtures?.length?d.fixtures.map(f=>`<div class="item"><b>${esc(f.home)} vs ${esc(f.away)}</b><div class="muted">${esc(f.league)} · ${esc(f.date)} ${esc(f.time||'')}</div></div>`).join(''):'No hay partidos publicados para hoy en las ligas consultadas.';$('history').innerHTML=d.history?.length?d.history.map(h=>`<div class="item">${esc(h.day)} · ${esc(h.message)}</div>`).join(''):'Todavía no hay alertas.'}catch(e){$('state').textContent='Sin conexión';$('message').textContent=e.message+'; intentá nuevamente.'}}function decodeKey(s){let p='='.repeat((4-s.length%4)%4),b=atob((s+p).replace(/-/g,'+').replace(/_/g,'/'));return Uint8Array.from([...b].map(c=>c.charCodeAt(0)))}async function subscribe(){try{if(!('serviceWorker'in navigator)||!('PushManager'in window))throw Error('Este navegador no admite notificaciones push.');let reg=await navigator.serviceWorker.register('/sw.js'),cfg=await(await fetch('/api/config')).json();if(!cfg.vapidPublicKey)throw Error('El servidor aún no configuró las notificaciones.');if(await Notification.requestPermission()!=='granted')throw Error('No se autorizó el permiso de notificaciones.');let s=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:decodeKey(cfg.vapidPublicKey)});let r=await fetch('/api/subscribe',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(s)});if(!r.ok)throw Error('No se pudo registrar este dispositivo.');$('message').textContent='Alertas activadas en este celular.'}catch(e){$('message').textContent=e.message}}$('refresh').onclick=load;$('notify').onclick=subscribe;load();setInterval(load,300000);if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
-</script></body></html>
+
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#101827">
+<link rel="manifest" href="/manifest.webmanifest">
+<title>GolStats PY</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b1220;color:#edf4ff;font:15px system-ui}
+header{padding:20px;background:#101827;border-bottom:1px solid #2a3b52}
+.wrap{max-width:940px;margin:auto;padding:16px}
+h1{margin:0;font-size:25px}
+p{color:#aab9cc}
+.card{background:#121e30;border:1px solid #2a3b52;border-radius:14px;padding:15px;margin:14px 0}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+button{border:0;border-radius:9px;padding:12px 15px;background:#25c78a;color:#052016;font-weight:750}
+.alt{background:#293c56;color:#edf4ff;border:1px solid #405675}
+.muted{color:#aab9cc;font-size:13px}
+.pill{font-size:12px;background:#203d35;color:#8af0c5;padding:5px 8px;border-radius:20px}
+.item{padding:12px 0;border-bottom:1px solid #2a3b52}
+.item:last-child{border:0}
+.warn{padding:12px;background:#292313;color:#f2dda2;border-left:3px solid #e4b84b;border-radius:7px}
+.section-title{font-size:18px;margin:8px 0}
+.safe{border-left:3px solid #25c78a;padding-left:12px}
+.risk{border-left:3px solid #e4b84b;padding-left:12px}
+</style>
+</head>
+<body>
+<header>
+<div class="wrap">
+<h1>⚽ GolStats PY</h1>
+<p>Motor independiente de análisis · Paraguay</p>
+</div>
+</header>
+<main class="wrap">
+<section class="card">
+<div class="row" style="justify-content:space-between">
+<h2>Panel diario</h2>
+<span class="pill" id="state">Conectando…</span>
+</div>
+<div class="row">
+<button id="refresh">Actualizar análisis</button>
+<button class="alt" id="notify">Activar alertas en este celular</button>
+</div>
+<p id="message" class="muted">Consultando el servidor…</p>
+
+<div class="safe">
+<h3 class="section-title">🟢 Apuesta conservadora · 70% o más</h3>
+<div id="conservative" class="muted">Cargando selecciones…</div>
+</div>
+
+<div class="risk" style="margin-top:20px">
+<h3 class="section-title">🟠 Apuesta de mayor riesgo · 60% a 69%</h3>
+<div id="risky" class="muted">Cargando selecciones…</div>
+</div>
+</section>
+
+<section class="card">
+<h2>Partidos encontrados</h2>
+<div id="fixtures" class="muted">Cargando…</div>
+</section>
+
+<section class="card">
+<h2>Historial de alertas</h2>
+<div id="history" class="muted">Sin alertas registradas.</div>
+</section>
+
+<section class="card">
+<h3>Metodología y límites</h3>
+<p class="muted">Estimación Poisson sencilla basada en los últimos partidos como local y visitante. No incluye xG, lesiones, alineaciones ni cuotas reales. Se exigen al menos cuatro partidos recientes por equipo.</p>
+<div class="warn">Alertas exclusivamente virtuales. La fuente se actualiza diariamente, no en vivo. Las probabilidades son estimaciones del modelo y no garantías de resultado.</div>
+</section>
+</main>
+
+<script>
+const $=x=>document.getElementById(x);
+
+function esc(s){
+return String(s??'').replace(/[&<>"']/g,c=>({
+'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+}[c]));
+}
+
+function renderPicks(picks){
+const valid=(Array.isArray(picks)?picks:[])
+.filter(p=>Number.isFinite(Number(p.over25)))
+.sort((a,b)=>Number(b.over25)-Number(a.over25));
+
+const conservative=valid.filter(p=>Number(p.over25)>=70);
+const risky=valid.filter(p=>Number(p.over25)>=60&&Number(p.over25)<=69);
+
+function card(p){
+return `<div class="item">
+<b>${esc(p.home)} vs ${esc(p.away)}</b>
+<div class="muted">${esc(p.league)} · ${esc(p.date)} ${esc(p.time||'')}</div>
+<b>Más de 2.5 goles: ${esc(p.over25)}%</b>
+<div class="muted">Cuota justa teórica: ${esc(p.fairOdds??'No disponible')} · no es cuota de mercado</div>
+<div class="muted">Muestra: ${esc(p.samplesHome??'—')} local / ${esc(p.samplesAway??'—')} visitante</div>
+</div>`;
+}
+
+$('conservative').innerHTML=conservative.length
+?conservative.map(card).join('')
+:'<p>No hay selecciones que alcancen el 70%.</p>';
+
+$('risky').innerHTML=risky.length
+?risky.map(card).join('')
+:'<p>No hay selecciones entre el 60% y el 69%.</p>';
+}
+
+async function load(){
+try{
+let r=await fetch('/api/today');
+if(!r.ok)throw Error('Servidor no disponible');
+let d=await r.json();
+
+$('state').textContent='Servidor conectado';
+$('message').textContent=d.generatedAt
+?'Último análisis: '+new Date(d.generatedAt).toLocaleString('es-PY')
+:'Esperando el primer análisis programado';
+
+renderPicks(d.picks);
+
+$('fixtures').innerHTML=d.fixtures?.length
+?d.fixtures.map(f=>`<div class="item">
+<b>${esc(f.home)} vs ${esc(f.away)}</b>
+<div class="muted">${esc(f.league)} · ${esc(f.date)} ${esc(f.time||'')}</div>
+</div>`).join('')
+:'No hay partidos publicados para hoy en las ligas consultadas.';
+
+$('history').innerHTML=d.history?.length
+?d.history.map(h=>`<div class="item">${esc(h.day)} · ${esc(h.message)}</div>`).join('')
+:'Todavía no hay alertas.';
+
+}catch(e){
+$('state').textContent='Sin conexión';
+$('message').textContent=e.message+'; intentá nuevamente.';
+}
+}
+
+function decodeKey(s){
+let p='='.repeat((4-s.length%4)%4);
+let b=atob((s+p).replace(/-/g,'+').replace(/_/g,'/'));
+return Uint8Array.from([...b].map(c=>c.charCodeAt(0)));
+}
+
+async function subscribe(){
+try{
+if(!('serviceWorker'in navigator)||!('PushManager'in window))
+throw Error('Este navegador no admite notificaciones push.');
+
+let reg=await navigator.serviceWorker.register('/sw.js');
+let cfg=await(await fetch('/api/config')).json();
+
+if(!cfg.vapidPublicKey)
+throw Error('El servidor aún no configuró las notificaciones.');
+
+if(await Notification.requestPermission()!=='granted')
+throw Error('No se autorizó el permiso de notificaciones.');
+
+let s=await reg.pushManager.subscribe({
+userVisibleOnly:true,
+applicationServerKey:decodeKey(cfg.vapidPublicKey)
+});
+
+let r=await fetch('/api/subscribe',{
+method:'POST',
+headers:{'content-type':'application/json'},
+body:JSON.stringify(s)
+});
+
+if(!r.ok)throw Error('No se pudo registrar este dispositivo.');
+
+$('message').textContent='Alertas activadas en este celular.';
+}catch(e){
+$('message').textContent=e.message;
+}
+}
+
+$('refresh').onclick=load;
+$('notify').onclick=subscribe;
+load();
+setInterval(load,300000);
+
+if('serviceWorker'in navigator)
+navigator.serviceWorker.register('/sw.js').catch(()=>{});
+</script>
+</body>
+</html>
