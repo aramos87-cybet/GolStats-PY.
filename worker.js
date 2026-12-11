@@ -17,8 +17,10 @@ const BASE = 'https://raw.githubusercontent.com/oladeeayo/open-matchday/master/d
 
 function parseCSV(s) {
   let a = [], r = [], v = '', q = false;
+
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
+
     if (c === '"') {
       if (q && s[i + 1] === '"') {
         v += '"';
@@ -33,11 +35,16 @@ function parseCSV(s) {
       if (r.some(x => x !== '')) a.push(r);
       r = [];
       v = '';
-    } else v += c;
+    } else {
+      v += c;
+    }
   }
+
   r.push(v);
   if (r.some(x => x !== '')) a.push(r);
+
   const h = a.shift() || [];
+
   return a.map(x =>
     Object.fromEntries(h.map((k, i) => [k, x[i] ?? '']))
   );
@@ -45,7 +52,11 @@ function parseCSV(s) {
 
 async function csv(folder, type) {
   const response = await fetch(`${BASE}${folder}/${type}_2627.csv`);
-  if (!response.ok) throw new Error('CSV no disponible');
+
+  if (!response.ok) {
+    throw new Error('CSV no disponible');
+  }
+
   return parseCSV(await response.text());
 }
 
@@ -63,11 +74,19 @@ const pois = (k, l) =>
 
 function predict(home, away, results) {
   const h = results
-    .filter(x => x.home === home && x.ft_home !== '' && x.ft_away !== '')
+    .filter(x =>
+      x.home === home &&
+      x.ft_home !== '' &&
+      x.ft_away !== ''
+    )
     .slice(-8);
 
   const a = results
-    .filter(x => x.away === away && x.ft_home !== '' && x.ft_away !== '')
+    .filter(x =>
+      x.away === away &&
+      x.ft_home !== '' &&
+      x.ft_away !== ''
+    )
     .slice(-8);
 
   if (h.length < 4 || a.length < 4) return null;
@@ -83,9 +102,12 @@ function predict(home, away, results) {
   ));
 
   let under = 0;
+
   for (let i = 0; i <= 8; i++) {
     for (let j = 0; j <= 8; j++) {
-      if (i + j <= 2) under += pois(i, lh) * pois(j, la);
+      if (i + j <= 2) {
+        under += pois(i, lh) * pois(j, la);
+      }
     }
   }
 
@@ -112,24 +134,7 @@ const getLastDay = day => {
   return d.toISOString().slice(0, 10);
 };
 
-async function ensureTables(env)
-  await env.DB.prepare(`
-    CREATE TABLE IF NOT EXISTS combinations (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      legs TEXT NOT NULL,
-      combined_probability REAL NOT NULL,
-      fair_odds REAL NOT NULL,
-      status TEXT NOT NULL DEFAULT 'pending',
-      created_at TEXT NOT NULL,
-      settled_at TEXT
-    )
-  `).run();
-
-  await env.DB.prepare(`
-    CREATE INDEX IF NOT EXISTS idx_combinations_status
-    ON combinations(status)
-  `).run();
- {
+async function ensureTables(env) {
   await env.DB.prepare(`
     CREATE TABLE IF NOT EXISTS predictions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -158,6 +163,40 @@ async function ensureTables(env)
   await env.DB.prepare(`
     CREATE INDEX IF NOT EXISTS idx_predictions_category
     ON predictions(category)
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS combinations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      legs TEXT NOT NULL,
+      combined_probability REAL NOT NULL,
+      fair_odds REAL NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TEXT NOT NULL,
+      settled_at TEXT
+    )
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE INDEX IF NOT EXISTS idx_combinations_status
+    ON combinations(status)
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS reports (
+      day TEXT PRIMARY KEY,
+      body TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS alerts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      day TEXT NOT NULL,
+      message TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )
   `).run();
 }
 
@@ -227,12 +266,174 @@ async function settlePredictions(env, league, results) {
   }
 }
 
+/* Actualizar los resultados de las combinadas */
+
+async function settleCombinations(env, league, results) {
+  const pending = await env.DB.prepare(`
+    SELECT id, legs
+    FROM combinations
+    WHERE status = 'pending'
+  `).all();
+
+  for (const combination of pending.results || []) {
+    let legs;
+
+    try {
+      legs = JSON.parse(combination.legs);
+    } catch {
+      continue;
+    }
+
+    let changed = false;
+
+    for (const leg of legs) {
+      if (leg.league !== league || leg.status !== 'pending') continue;
+
+      const result = results.find(x =>
+        x.date === leg.date &&
+        x.home === leg.home &&
+        x.away === leg.away &&
+        x.ft_home !== '' &&
+        x.ft_away !== '' &&
+        Number.isFinite(Number(x.ft_home)) &&
+        Number.isFinite(Number(x.ft_away))
+      );
+
+      if (!result) continue;
+
+      const gh = Number(result.ft_home);
+      const ga = Number(result.ft_away);
+
+      leg.goalsHome = gh;
+      leg.goalsAway = ga;
+      leg.status = gh + ga >= 3 ? 'acertado' : 'fallado';
+
+      changed = true;
+    }
+
+    if (!changed) continue;
+
+    const failed = legs.some(x => x.status === 'fallado');
+    const allSettled = legs.every(x => x.status === 'acertado' || x.status === 'fallado');
+
+    let status = 'pending';
+
+    if (failed) {
+      status = 'fallado';
+    } else if (allSettled) {
+      status = 'acertado';
+    }
+
+    await env.DB.prepare(`
+      UPDATE combinations
+      SET legs = ?, status = ?,
+          settled_at = CASE WHEN ? != 'pending' THEN ? ELSE NULL END
+      WHERE id = ?
+    `).bind(
+      JSON.stringify(legs),
+      status,
+      status,
+      new Date().toISOString(),
+      combination.id
+    ).run();
+  }
+}
+
+/* Guardar una combinada virtual */
+
+async function createCombination(env, body) {
+  if (!Array.isArray(body.legs) || body.legs.length < 1 || body.legs.length > 10) {
+    throw new Error('La combinación debe tener entre 1 y 10 partidos.');
+  }
+
+  const legs = body.legs.map(raw => {
+    const league = String(raw.league || '').trim();
+    const date = String(raw.date || '').trim();
+    const home = String(raw.home || '').trim();
+    const away = String(raw.away || '').trim();
+    const over25 = Number(raw.over25);
+
+    if (!league || !date || !home || !away) {
+      throw new Error('Faltan datos de uno de los partidos.');
+    }
+
+    if (!Number.isFinite(over25) || over25 < 1 || over25 > 100) {
+      throw new Error('La probabilidad de un partido no es válida.');
+    }
+
+    return {
+      league,
+      date,
+      home,
+      away,
+      over25,
+      status: 'pending',
+      goalsHome: null,
+      goalsAway: null
+    };
+  });
+
+  const unique = new Set(legs.map(p =>
+    matchKey(p.league, p.date, p.home, p.away)
+  ));
+
+  if (unique.size !== legs.length) {
+    throw new Error('No se puede repetir un partido en la combinación.');
+  }
+
+  const probability = legs.reduce(
+    (value, leg) => value * (leg.over25 / 100),
+    1
+  );
+
+  const fairOdds = 1 / probability;
+  const createdAt = new Date().toISOString();
+
+  const result = await env.DB.prepare(`
+    INSERT INTO combinations
+    (legs,combined_probability,fair_odds,status,created_at)
+    VALUES (?,?,?,'pending',?)
+  `).bind(
+    JSON.stringify(legs),
+    probability * 100,
+    fairOdds,
+    createdAt
+  ).run();
+
+  return {
+    id: result.meta.last_row_id,
+    legs,
+    combinedProbability: +(probability * 100).toFixed(2),
+    fairOdds: +fairOdds.toFixed(2),
+    status: 'pending',
+    createdAt
+  };
+}
+
+/* Consultar el historial */
+
+async function getCombinations(env) {
+  const result = await env.DB.prepare(`
+    SELECT id,legs,combined_probability,fair_odds,
+           status,created_at,settled_at
+    FROM combinations
+    ORDER BY id DESC
+    LIMIT 100
+  `).all();
+
+  return (result.results || []).map(row => ({
+    ...row,
+    legs: JSON.parse(row.legs)
+  }));
+}
+
+/* Estadísticas de predicciones individuales */
 
 async function getPerformance(env) {
   const result = await env.DB.prepare(`
-    SELECT category, status, COUNT(*) AS total
+    SELECT category,status,COUNT(*) AS total
     FROM predictions
-    GROUP BY category, status
+    GROUP BY category,status
   `).all();
 
   const stats = {
@@ -258,11 +459,11 @@ async function getPerformance(env) {
 
     const estado = String(row.status).toLowerCase();
 
-    if (estado === "acertado" || estado === "acertados" || estado === "won") {
+    if (['acertado', 'acertados', 'won'].includes(estado)) {
       s.acertados += Number(row.total);
-    } else if (estado === "fallado" || estado === "fallados" || estado === "lost") {
+    } else if (['fallado', 'fallados', 'lost'].includes(estado)) {
       s.fallados += Number(row.total);
-    } else if (estado === "pendiente" || estado === "pendientes" || estado === "pending") {
+    } else {
       s.pendientes += Number(row.total);
     }
   }
@@ -270,13 +471,54 @@ async function getPerformance(env) {
   for (const s of Object.values(stats)) {
     s.evaluados = s.acertados + s.fallados;
     s.porcentaje = s.evaluados
-      ? Math.round((s.acertados / s.evaluados) * 100)
+      ? Math.round(s.acertados / s.evaluados * 100)
       : null;
   }
 
   return stats;
 }
 
+/* Estadísticas de combinadas */
+
+async function getCombinationPerformance(env) {
+  const result = await env.DB.prepare(`
+    SELECT status, COUNT(*) AS total
+    FROM combinations
+    GROUP BY status
+  `).all();
+
+  const stats = {
+    acertadas: 0,
+    falladas: 0,
+    pendientes: 0,
+    evaluadas: 0,
+    porcentaje: null,
+    total: 0
+  };
+
+  for (const row of result.results || []) {
+    const total = Number(row.total);
+    stats.total += total;
+
+    if (row.status === 'acertado') {
+      stats.acertadas += total;
+    } else if (row.status === 'fallado') {
+      stats.falladas += total;
+    } else {
+      stats.pendientes += total;
+    }
+  }
+
+  stats.evaluadas = stats.acertadas + stats.falladas;
+
+  stats.porcentaje = stats.evaluadas
+    ? Math.round(stats.acertadas / stats.evaluadas * 100)
+    : null;
+
+  return stats;
+}
+
+/* Construir el análisis diario */
 
 async function build(env) {
   await ensureTables(env);
@@ -294,6 +536,7 @@ async function build(env) {
       ]);
 
       await settlePredictions(env, league, rs);
+      await settleCombinations(env, league, rs);
 
       for (const f of fx.filter(x =>
         x.date >= day && x.date <= lastDay
@@ -328,9 +571,10 @@ async function build(env) {
     picks: picks.slice(0, 5)
   };
 
-  await env.DB.prepare(
-    'INSERT OR REPLACE INTO reports(day,body,created_at) VALUES(?,?,?)'
-  ).bind(
+  await env.DB.prepare(`
+    INSERT OR REPLACE INTO reports(day,body,created_at)
+    VALUES(?,?,?)
+  `).bind(
     day,
     JSON.stringify(report),
     report.generatedAt
@@ -342,27 +586,35 @@ async function build(env) {
         .join('; ')}`
     : 'Hoy no hay recomendación que alcance el filtro del 60%.';
 
-  await env.DB.prepare(
-    'INSERT INTO alerts(day,message,created_at) VALUES(?,?,?)'
-  ).bind(day, message, new Date().toISOString()).run();
+  await env.DB.prepare(`
+    INSERT INTO alerts(day,message,created_at)
+    VALUES(?,?,?)
+  `).bind(
+    day,
+    message,
+    new Date().toISOString()
+  ).run();
 
   return report;
 }
 
-async function dashboardData(env, day) {
-  const report = await env.DB.prepare(
-    'SELECT body FROM reports WHERE day = ?'
-  ).bind(day).first();
+/* Datos del panel */
 
-  const history = await env.DB.prepare(
-    'SELECT day,message FROM alerts ORDER BY id DESC LIMIT 7'
-  ).all();
+async function dashboardData(env, day) {
+  const report = await env.DB.prepare(`
+    SELECT body FROM reports WHERE day = ?
+  `).bind(day).first();
+
+  const history = await env.DB.prepare(`
+    SELECT day,message FROM alerts
+    ORDER BY id DESC LIMIT 7
+  `).all();
 
   const predictions = await env.DB.prepare(`
     SELECT league,match_date,home,away,over25,category,
            status,goals_home,goals_away
     FROM predictions
-    ORDER BY match_date DESC, id DESC
+    ORDER BY match_date DESC,id DESC
     LIMIT 50
   `).all();
 
@@ -372,7 +624,9 @@ async function dashboardData(env, day) {
       : { day, fixtures: [], picks: [], generatedAt: null }),
     history: history.results || [],
     performance: await getPerformance(env),
-    predictionHistory: predictions.results || []
+    predictionHistory: predictions.results || [],
+    combinationPerformance: await getCombinationPerformance(env),
+    combinations: await getCombinations(env)
   };
 }
 
@@ -381,7 +635,10 @@ export default {
     const u = new URL(req.url);
 
     if (u.pathname === '/api/health') {
-      return Response.json({ ok: true, app: 'GolStats PY' });
+      return Response.json({
+        ok: true,
+        app: 'GolStats PY'
+      });
     }
 
     if (u.pathname === '/api/config') {
@@ -395,14 +652,50 @@ export default {
       );
     }
 
-    if (u.pathname === '/api/today') {
+    if (u.pathname === '/api/today' && req.method === 'GET') {
       await ensureTables(env);
       return Response.json(await dashboardData(env, pyDay()));
     }
 
-    if (u.pathname === '/api/performance') {
+    if (u.pathname === '/api/performance' && req.method === 'GET') {
       await ensureTables(env);
-      return Response.json(await getPerformance(env));
+
+      return Response.json({
+        predictions: await getPerformance(env),
+        combinations: await getCombinationPerformance(env)
+      });
+    }
+
+    /* Guardar y consultar combinadas */
+
+    if (u.pathname === '/api/combinations') {
+      await ensureTables(env);
+
+      if (req.method === 'GET') {
+        return Response.json({
+          combinations: await getCombinations(env),
+          performance: await getCombinationPerformance(env)
+        });
+      }
+
+      if (req.method === 'POST') {
+        try {
+          const body = await req.json();
+          const combination = await createCombination(env, body);
+
+          return Response.json({
+            ok: true,
+            combination
+          }, { status: 201 });
+        } catch (error) {
+          return Response.json({
+            ok: false,
+            error: error.message || 'No se pudo guardar la combinación.'
+          }, { status: 400 });
+        }
+      }
+
+      return new Response('Method Not Allowed', { status: 405 });
     }
 
     if (u.pathname === '/api/run' && req.method === 'POST') {
