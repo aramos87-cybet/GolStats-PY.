@@ -28,7 +28,7 @@ button{border:0;border-radius:9px;padding:12px 15px;background:#25c78a;color:#05
 .risk{border-left:3px solid #e4b84b;padding-left:12px}
 .pick{width:100%;text-align:left;margin-top:9px;background:#293c56;color:#edf4ff;border:1px solid #405675}
 .pick.selected{background:#174b3b;border:1px solid #25c78a;color:#a5f5d5}
-#slip{position:sticky;bottom:8px;background:#18283d;border:1px solid #25c78a;box-shadow:0 4px 20px #0008}
+#slip{position:sticky;bottom:8px;background:#18283d;border:1px solid #25c78a;box-shadow:0 4px 20px #0008;z-index:5}
 .big{font-size:24px;font-weight:800;color:#8af0c5}
 </style>
 </head>
@@ -63,7 +63,7 @@ button{border:0;border-radius:9px;padding:12px 15px;background:#25c78a;color:#05
 
 <section class="card">
 <h2>🎯 Armar combinación virtual</h2>
-<p class="muted">Elegí los partidos que quieras combinar. Tocá nuevamente para desmarcarlos.</p>
+<p class="muted">Seleccioná partidos desde las apuestas o desde Partidos encontrados.</p>
 <div id="slip">
 <div class="row" style="justify-content:space-between">
 <b>Mi combinación</b>
@@ -80,7 +80,8 @@ button{border:0;border-radius:9px;padding:12px 15px;background:#25c78a;color:#05
 </section>
 
 <section class="card">
-<h2>Partidos encontrados</h2>
+<h2>⚽ Partidos encontrados</h2>
+<p class="muted">Podés seleccionar cualquier partido de esta lista.</p>
 <div id="fixtures" class="muted">Cargando…</div>
 </section>
 
@@ -100,6 +101,7 @@ button{border:0;border-radius:9px;padding:12px 15px;background:#25c78a;color:#05
 const $=x=>document.getElementById(x);
 let selected=new Map();
 let allPicks=[];
+let allFixtures=[];
 
 function esc(s){
 return String(s??'').replace(/[&<>"']/g,c=>({
@@ -107,16 +109,39 @@ return String(s??'').replace(/[&<>"']/g,c=>({
 }[c]));
 }
 
-function key(p){
-return [p.league,p.date,p.home,p.away].join('|');
+function normalize(p){
+return {
+...p,
+home:p.home??p.local??p.equipo_local??'Equipo local',
+away:p.away??p.visitante??p.equipo_visitante??'Equipo visitante',
+league:p.league??p.liga??p.competicion??'Competición',
+date:p.date??p.fecha??'',
+time:p.time??p.hora??'',
+over25:p.over25??p.probabilidad??p.probabilidad_over25??null,
+fairOdds:p.fairOdds??p.cuotaJusta??p.cuota_justa??null
+};
 }
 
-function togglePick(p){
+function key(p){
+const n=normalize(p);
+return [n.league,n.date,n.home,n.away]
+.map(v=>String(v).trim().toLowerCase()).join('|');
+}
+
+function validProbability(p){
+const n=Number(p.over25);
+return p.over25!==null && p.over25!=='' &&
+Number.isFinite(n) && n>0 && n<=100;
+}
+
+function togglePick(raw){
+const p=normalize(raw);
 const k=key(p);
 if(selected.has(k)) selected.delete(k);
 else selected.set(k,p);
 renderSelection();
 renderPicks(allPicks);
+renderFixtures(allFixtures);
 }
 
 function renderSelection(){
@@ -130,12 +155,25 @@ return;
 }
 
 $('selection').innerHTML=list.map(p=>
-`<div class="item">${esc(p.home)} vs ${esc(p.away)} · ${esc(p.over25)}%</div>`
+`<div class="item">
+<b>${esc(p.home)} vs ${esc(p.away)}</b>
+<div class="muted">${validProbability(p)
+?'Más de 2.5 goles: '+esc(p.over25)+'%'
+:'Probabilidad todavía no disponible'}</div>
+</div>`
 ).join('');
+
+if(!list.every(validProbability)){
+$('combined').innerHTML=`
+<div class="warn">
+No se puede calcular todavía la probabilidad combinada: uno o más partidos no tienen una estimación del modelo.
+</div>`;
+return;
+}
 
 const probability=list.reduce((v,p)=>v*(Number(p.over25)/100),1);
 const fairOdds=1/probability;
-let risk=probability>=0.50?'Moderado':probability>=0.25?'Alto':'Muy alto';
+const risk=probability>=0.50?'Moderado':probability>=0.25?'Alto':'Muy alto';
 
 $('combined').innerHTML=`
 <div class="item">
@@ -146,27 +184,28 @@ $('combined').innerHTML=`
 </div>`;
 }
 
-function renderPicks(picks){
-const valid=(Array.isArray(picks)?picks:[])
-.filter(p=>Number.isFinite(Number(p.over25)))
-.sort((a,b)=>Number(b.over25)-Number(a.over25));
-
-const conservative=valid.filter(p=>Number(p.over25)>=70);
-const risky=valid.filter(p=>Number(p.over25)>=60&&Number(p.over25)<=69);
-
 function card(p){
 const chosen=selected.has(key(p));
 return `<div class="item">
 <b>${esc(p.home)} vs ${esc(p.away)}</b>
-<div class="muted">${esc(p.league)} · ${esc(p.date)} ${esc(p.time||'')}</div>
-<b>Más de 2.5 goles: ${esc(p.over25)}%</b>
+<div class="muted">${esc(p.league)} · ${esc(p.date)} ${esc(p.time)}</div>
+<b>Más de 2.5 goles: ${validProbability(p)?esc(p.over25)+'%':'No disponible'}</b>
 <div class="muted">Cuota justa teórica: ${esc(p.fairOdds??'No disponible')}</div>
 <div class="muted">Muestra: ${esc(p.samplesHome??'—')} local / ${esc(p.samplesAway??'—')} visitante</div>
-<button class="pick ${chosen?'selected':''}" data-key="${esc(key(p))}">
+<button class="pick ${chosen?'selected':''}" data-pick-key="${esc(key(p))}">
 ${chosen?'✓ Seleccionado':'＋ Seleccionar partido'}
 </button>
 </div>`;
 }
+
+function renderPicks(picks){
+const valid=(Array.isArray(picks)?picks:[])
+.map(normalize)
+.filter(p=>validProbability(p))
+.sort((a,b)=>Number(b.over25)-Number(a.over25));
+
+const conservative=valid.filter(p=>Number(p.over25)>=70);
+const risky=valid.filter(p=>Number(p.over25)>=60&&Number(p.over25)<70);
 
 $('conservative').innerHTML=conservative.length
 ?conservative.map(card).join('')
@@ -176,19 +215,51 @@ $('risky').innerHTML=risky.length
 ?risky.map(card).join('')
 :'<p>No hay selecciones entre el 60% y el 69%.</p>';
 
-document.querySelectorAll('.pick').forEach(btn=>{
+document.querySelectorAll('[data-pick-key]').forEach(btn=>{
 btn.onclick=()=>{
-const p=allPicks.find(x=>key(x)===btn.dataset.key);
+const p=allPicks.map(normalize).find(x=>key(x)===btn.dataset.pickKey);
 if(p)togglePick(p);
+};
+});
+}
+
+function renderFixtures(fixtures){
+const list=(Array.isArray(fixtures)?fixtures:[]).map(normalize);
+$('fixtures').innerHTML=list.length
+?list.map((f,i)=>{
+const k=key(f);
+const chosen=selected.has(k);
+const matchingPick=allPicks.map(normalize).find(p=>key(p)===k);
+const probability=matchingPick?.over25??f.over25;
+return `<div class="item">
+<b>${esc(f.home)} vs ${esc(f.away)}</b>
+<div class="muted">${esc(f.league)} · ${esc(f.date)} ${esc(f.time)}</div>
+<div class="muted">Probabilidad Más de 2.5: ${
+probability!==null&&probability!==''&&Number.isFinite(Number(probability))
+?esc(probability)+'%':'Todavía no calculada'
+}</div>
+<button class="pick ${chosen?'selected':''}" data-fixture-index="${i}">
+${chosen?'✓ Seleccionado':'＋ Seleccionar partido'}
+</button>
+</div>`;
+}).join('')
+:'No hay partidos publicados.';
+
+document.querySelectorAll('[data-fixture-index]').forEach(btn=>{
+btn.onclick=()=>{
+const f=list[Number(btn.dataset.fixtureIndex)];
+if(!f)return;
+const matchingPick=allPicks.map(normalize).find(p=>key(p)===key(f));
+togglePick(matchingPick??f);
 };
 });
 }
 
 async function load(){
 try{
-let r=await fetch('/api/today');
+const r=await fetch('/api/today');
 if(!r.ok)throw Error('Servidor no disponible');
-let d=await r.json();
+const d=await r.json();
 
 $('state').textContent='Servidor conectado';
 $('message').textContent=d.generatedAt
@@ -196,14 +267,9 @@ $('message').textContent=d.generatedAt
 :'Esperando análisis programado';
 
 allPicks=Array.isArray(d.picks)?d.picks:[];
+allFixtures=Array.isArray(d.fixtures)?d.fixtures:[];
 renderPicks(allPicks);
-
-$('fixtures').innerHTML=d.fixtures?.length
-?d.fixtures.map(f=>`<div class="item">
-<b>${esc(f.home)} vs ${esc(f.away)}</b>
-<div class="muted">${esc(f.league)} · ${esc(f.date)} ${esc(f.time||'')}</div>
-</div>`).join('')
-:'No hay partidos publicados.';
+renderFixtures(allFixtures);
 
 $('history').innerHTML=d.history?.length
 ?d.history.map(h=>`<div class="item">${esc(h.day)} · ${esc(h.message)}</div>`).join('')
@@ -218,6 +284,7 @@ $('clear').onclick=()=>{
 selected.clear();
 renderSelection();
 renderPicks(allPicks);
+renderFixtures(allFixtures);
 };
 
 $('save').onclick=()=>{
@@ -225,8 +292,13 @@ if(!selected.size){
 alert('Primero seleccioná al menos un partido.');
 return;
 }
-const data=[...selected.values()].map(p=>p.home+' vs '+p.away+' ('+p.over25+'%)').join('\n');
-const probability=[...selected.values()].reduce((v,p)=>v*Number(p.over25)/100,1);
+const list=[...selected.values()];
+if(!list.every(validProbability)){
+alert('Hay partidos sin probabilidad calculada. No se puede calcular la combinada completa.');
+return;
+}
+const data=list.map(p=>p.home+' vs '+p.away+' ('+p.over25+'%)').join('\n');
+const probability=list.reduce((v,p)=>v*Number(p.over25)/100,1);
 alert('Combinación virtual preparada:\n\n'+data+'\n\nProbabilidad teórica: '+(probability*100).toFixed(2)+'%\nCuota justa: '+(1/probability).toFixed(2));
 };
 
@@ -234,8 +306,8 @@ $('refresh').onclick=load;
 $('notify').onclick=subscribe;
 
 function decodeKey(s){
-let p='='.repeat((4-s.length%4)%4);
-let b=atob((s+p).replace(/-/g,'+').replace(/_/g,'/'));
+const p='='.repeat((4-s.length%4)%4);
+const b=atob((s+p).replace(/-/g,'+').replace(/_/g,'/'));
 return Uint8Array.from([...b].map(c=>c.charCodeAt(0)));
 }
 
@@ -243,16 +315,16 @@ async function subscribe(){
 try{
 if(!('serviceWorker'in navigator)||!('PushManager'in window))
 throw Error('Este navegador no admite notificaciones push.');
-let reg=await navigator.serviceWorker.register('/sw.js');
-let cfg=await(await fetch('/api/config')).json();
+const reg=await navigator.serviceWorker.register('/sw.js');
+const cfg=await(await fetch('/api/config')).json();
 if(!cfg.vapidPublicKey)throw Error('El servidor aún no configuró las notificaciones.');
 if(await Notification.requestPermission()!=='granted')
 throw Error('No se autorizó el permiso.');
-let s=await reg.pushManager.subscribe({
+const s=await reg.pushManager.subscribe({
 userVisibleOnly:true,
 applicationServerKey:decodeKey(cfg.vapidPublicKey)
 });
-let r=await fetch('/api/subscribe',{
+const r=await fetch('/api/subscribe',{
 method:'POST',
 headers:{'content-type':'application/json'},
 body:JSON.stringify(s)
