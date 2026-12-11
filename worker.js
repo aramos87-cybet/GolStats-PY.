@@ -266,8 +266,6 @@ async function settlePredictions(env, league, results) {
   }
 }
 
-/* Actualizar los resultados de las combinadas */
-
 async function settleCombinations(env, league, results) {
   const pending = await env.DB.prepare(`
     SELECT id, legs
@@ -314,7 +312,9 @@ async function settleCombinations(env, league, results) {
     if (!changed) continue;
 
     const failed = legs.some(x => x.status === 'fallado');
-    const allSettled = legs.every(x => x.status === 'acertado' || x.status === 'fallado');
+    const allSettled = legs.every(x =>
+      x.status === 'acertado' || x.status === 'fallado'
+    );
 
     let status = 'pending';
 
@@ -338,8 +338,6 @@ async function settleCombinations(env, league, results) {
     ).run();
   }
 }
-
-/* Guardar una combinada virtual */
 
 async function createCombination(env, body) {
   if (!Array.isArray(body.legs) || body.legs.length < 1 || body.legs.length > 10) {
@@ -410,8 +408,6 @@ async function createCombination(env, body) {
   };
 }
 
-/* Consultar el historial */
-
 async function getCombinations(env) {
   const result = await env.DB.prepare(`
     SELECT id,legs,combined_probability,fair_odds,
@@ -426,8 +422,6 @@ async function getCombinations(env) {
     legs: JSON.parse(row.legs)
   }));
 }
-
-/* Estadísticas de predicciones individuales */
 
 async function getPerformance(env) {
   const result = await env.DB.prepare(`
@@ -478,8 +472,6 @@ async function getPerformance(env) {
   return stats;
 }
 
-/* Estadísticas de combinadas */
-
 async function getCombinationPerformance(env) {
   const result = await env.DB.prepare(`
     SELECT status, COUNT(*) AS total
@@ -517,8 +509,6 @@ async function getCombinationPerformance(env) {
 
   return stats;
 }
-
-/* Construir el análisis diario */
 
 async function build(env) {
   await ensureTables(env);
@@ -598,8 +588,6 @@ async function build(env) {
   return report;
 }
 
-/* Datos del panel */
-
 async function dashboardData(env, day) {
   const report = await env.DB.prepare(`
     SELECT body FROM reports WHERE day = ?
@@ -630,9 +618,50 @@ async function dashboardData(env, day) {
   };
 }
 
+/* Comprobar conexión con API-SPORTS */
+
+async function sportsStatus(env) {
+  if (!env.API_SPORTS_KEY) {
+    return Response.json({
+      ok: false,
+      message: 'Falta configurar API_SPORTS_KEY'
+    }, { status: 500 });
+  }
+
+  try {
+    const response = await fetch(
+      'https://v3.football.api-sports.io/status',
+      {
+        headers: {
+          'x-apisports-key': env.API_SPORTS_KEY
+        }
+      }
+    );
+
+    const data = await response.json();
+
+    return Response.json({
+      ok: response.ok,
+      httpStatus: response.status,
+      apiStatus: data.response?.account?.status ?? null,
+      requests: data.response?.requests ?? null,
+      errors: data.errors ?? null
+    });
+  } catch (error) {
+    return Response.json({
+      ok: false,
+      message: 'No se pudo conectar con API-SPORTS'
+    }, { status: 502 });
+  }
+}
+
 export default {
   async fetch(req, env) {
     const u = new URL(req.url);
+
+    if (u.pathname === '/api/sports-status' && req.method === 'GET') {
+      return sportsStatus(env);
+    }
 
     if (u.pathname === '/api/health') {
       return Response.json({
@@ -665,8 +694,6 @@ export default {
         combinations: await getCombinationPerformance(env)
       });
     }
-
-    /* Guardar y consultar combinadas */
 
     if (u.pathname === '/api/combinations') {
       await ensureTables(env);
