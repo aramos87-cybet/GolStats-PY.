@@ -1,19 +1,22 @@
 
 const LEAGUES = [
-  ['Premier League', 'ENG_1_premier-league'],
-  ['La Liga', 'ESP_1_la-liga'],
-  ['Serie A', 'ITA_1_serie-a'],
-  ['Bundesliga', 'GER_1_bundesliga'],
-  ['Ligue 1', 'FRA_1_ligue-1'],
-  ['Eredivisie', 'NED_1_eredivisie'],
-  ['Primeira Liga', 'POR_1_primeira-liga'],
-  ['Champions League', 'UEFA_1_champions-league'],
-  ['Brasileirao', 'BRA_1_serie-a'],
-  ['MLS', 'USA_1_mls'],
-  ['Argentina', 'ARG_1_primera-division']
+  ['Premier League', 'ENG_1_premier-league', 39],
+  ['La Liga', 'ESP_1_la-liga', 140],
+  ['Serie A', 'ITA_1_serie-a', 135],
+  ['Bundesliga', 'GER_1_bundesliga', 78],
+  ['Ligue 1', 'FRA_1_ligue-1', 61],
+  ['Eredivisie', 'NED_1_eredivisie', 88],
+  ['Primeira Liga', 'POR_1_primeira-liga', 94],
+  ['Champions League', 'UEFA_1_champions-league', 2],
+  ['Brasileirao', 'BRA_1_serie-a', 71],
+  ['MLS', 'USA_1_mls', 253],
+  ['Argentina', 'ARG_1_primera-division', 128]
 ];
 
-const BASE = 'https://raw.githubusercontent.com/oladeeayo/open-matchday/master/data/';
+const BASE =
+  'https://raw.githubusercontent.com/oladeeayo/open-matchday/master/data/';
+
+const API_BASE = 'https://v3.football.api-sports.io/';
 
 function parseCSV(s) {
   let a = [], r = [], v = '', q = false;
@@ -25,7 +28,9 @@ function parseCSV(s) {
       if (q && s[i + 1] === '"') {
         v += '"';
         i++;
-      } else q = !q;
+      } else {
+        q = !q;
+      }
     } else if (c === ',' && !q) {
       r.push(v);
       v = '';
@@ -51,7 +56,9 @@ function parseCSV(s) {
 }
 
 async function csv(folder, type) {
-  const response = await fetch(`${BASE}${folder}/${type}_2627.csv`);
+  const response = await fetch(
+    `${BASE}${folder}/${type}_2627.csv`
+  );
 
   if (!response.ok) {
     throw new Error('CSV no disponible');
@@ -61,7 +68,9 @@ async function csv(folder, type) {
 }
 
 const avg = a =>
-  a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+  a.length
+    ? a.reduce((x, y) => x + y, 0) / a.length
+    : null;
 
 const fact = n => {
   let x = 1;
@@ -134,6 +143,21 @@ const getLastDay = day => {
   return d.toISOString().slice(0, 10);
 };
 
+function localDate(isoDate) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Asuncion',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(new Date(isoDate));
+
+  const values = Object.fromEntries(
+    parts.map(p => [p.type, p.value])
+  );
+
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
 async function ensureTables(env) {
   await env.DB.prepare(`
     CREATE TABLE IF NOT EXISTS predictions (
@@ -198,6 +222,131 @@ async function ensureTables(env) {
       created_at TEXT NOT NULL
     )
   `).run();
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS api_fixtures_cache (
+      day TEXT PRIMARY KEY,
+      body TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )
+  `).run();
+}
+
+/* PARTIDOS REALES DE API-SPORTS */
+
+async function apiFixtures(env, day) {
+  if (!env.API_SPORTS_KEY) {
+    return {
+      ok: false,
+      error: 'Falta configurar API_SPORTS_KEY',
+      fixtures: []
+    };
+  }
+
+  const cached = await env.DB.prepare(`
+    SELECT body
+    FROM api_fixtures_cache
+    WHERE day = ?
+  `).bind(day).first();
+
+  if (cached) {
+    try {
+      return {
+        ok: true,
+        cached: true,
+        fixtures: JSON.parse(cached.body)
+      };
+    } catch {
+      // Si la caché está dañada, se vuelve a consultar.
+    }
+  }
+
+  try {
+    const url = new URL(`${API_BASE}fixtures`);
+    url.searchParams.set('date', day);
+    url.searchParams.set('timezone', 'America/Asuncion');
+
+    const response = await fetch(url.toString(), {
+      headers: {
+        'x-apisports-key': env.API_SPORTS_KEY
+      }
+    });
+
+    const data = await response.json();
+
+    if (!response.ok || (data.errors &&
+        Object.keys(data.errors).length > 0)) {
+      return {
+        ok: false,
+        error: data.errors || `HTTP ${response.status}`,
+        fixtures: []
+      };
+    }
+
+    if (!Array.isArray(data.response)) {
+      return {
+        ok: false,
+        error: 'Respuesta inesperada de API-SPORTS',
+        fixtures: []
+      };
+    }
+
+    const leagueMap = new Map(
+      LEAGUES.map(([name, folder, id]) => [Number(id), name])
+    );
+
+    const fixtures = data.response
+      .filter(item =>
+        leagueMap.has(Number(item.league?.id))
+      )
+      .map(item => {
+        const kickoff = item.fixture?.date || '';
+        const status = item.fixture?.status?.short || '';
+
+        return {
+          league: leagueMap.get(Number(item.league.id)),
+          date: kickoff ? localDate(kickoff) : day,
+          time: kickoff,
+          home: item.teams?.home?.name || '',
+          away: item.teams?.away?.name || '',
+          fixtureId: item.fixture?.id || null,
+          status,
+          ft_home: item.goals?.home ?? '',
+          ft_away: item.goals?.away ?? '',
+          source: 'API-SPORTS'
+        };
+      })
+      .filter(x =>
+        x.home &&
+        x.away &&
+        x.date === day &&
+        ['NS', 'TBD'].includes(x.status)
+      );
+
+    await env.DB.prepare(`
+      INSERT OR REPLACE INTO api_fixtures_cache
+      (day,body,created_at)
+      VALUES(?,?,?)
+    `).bind(
+      day,
+      JSON.stringify(fixtures),
+      new Date().toISOString()
+    ).run();
+
+    return {
+      ok: true,
+      cached: false,
+      fixtures
+    };
+  } catch (error) {
+    console.log('Error API-SPORTS:', String(error));
+
+    return {
+      ok: false,
+      error: 'No se pudo consultar API-SPORTS',
+      fixtures: []
+    };
+  }
 }
 
 function matchKey(league, date, home, away) {
@@ -340,8 +489,12 @@ async function settleCombinations(env, league, results) {
 }
 
 async function createCombination(env, body) {
-  if (!Array.isArray(body.legs) || body.legs.length < 1 || body.legs.length > 10) {
-    throw new Error('La combinación debe tener entre 1 y 10 partidos.');
+  if (!Array.isArray(body.legs) ||
+      body.legs.length < 1 ||
+      body.legs.length > 10) {
+    throw new Error(
+      'La combinación debe tener entre 1 y 10 partidos.'
+    );
   }
 
   const legs = body.legs.map(raw => {
@@ -355,8 +508,12 @@ async function createCombination(env, body) {
       throw new Error('Faltan datos de uno de los partidos.');
     }
 
-    if (!Number.isFinite(over25) || over25 < 1 || over25 > 100) {
-      throw new Error('La probabilidad de un partido no es válida.');
+    if (!Number.isFinite(over25) ||
+        over25 < 1 ||
+        over25 > 100) {
+      throw new Error(
+        'La probabilidad de un partido no es válida.'
+      );
     }
 
     return {
@@ -376,7 +533,9 @@ async function createCombination(env, body) {
   ));
 
   if (unique.size !== legs.length) {
-    throw new Error('No se puede repetir un partido en la combinación.');
+    throw new Error(
+      'No se puede repetir un partido en la combinación.'
+    );
   }
 
   const probability = legs.reduce(
@@ -510,6 +669,8 @@ async function getCombinationPerformance(env) {
   return stats;
 }
 
+/* CONSTRUIR INFORME DIARIO */
+
 async function build(env) {
   await ensureTables(env);
 
@@ -518,21 +679,54 @@ async function build(env) {
   const fixtures = [];
   const picks = [];
 
+  // Primero intenta obtener los partidos reales de API-SPORTS.
+  const api = await apiFixtures(env, day);
+
+  let source = 'API-SPORTS';
+
+  // Si API-SPORTS falla, utiliza el calendario CSV anterior.
+  if (api.ok) {
+    for (const fixture of api.fixtures) {
+      fixtures.push(fixture);
+    }
+  } else {
+    source = 'CSV de respaldo';
+
+    console.log(
+      'API-SPORTS no disponible. Se usa CSV:',
+      JSON.stringify(api.error)
+    );
+  }
+
   for (const [league, folder] of LEAGUES) {
     try {
-      const [fx, rs] = await Promise.all([
-        csv(folder, 'fixtures'),
-        csv(folder, 'results')
-      ]);
+      const rs = await csv(folder, 'results');
 
       await settlePredictions(env, league, rs);
       await settleCombinations(env, league, rs);
 
-      for (const f of fx.filter(x =>
-        x.date >= day && x.date <= lastDay
-      )) {
-        fixtures.push({ league, ...f });
+      let leagueFixtures = [];
 
+      if (api.ok) {
+        leagueFixtures = api.fixtures.filter(x =>
+          x.league === league
+        );
+      } else {
+        const fx = await csv(folder, 'fixtures');
+
+        leagueFixtures = fx
+          .filter(x =>
+            x.date >= day &&
+            x.date <= lastDay
+          )
+          .map(x => ({
+            league,
+            ...x,
+            source: 'CSV de respaldo'
+          }));
+      }
+
+      for (const f of leagueFixtures) {
         const model = predict(f.home, f.away, rs);
 
         if (model && model.over25 >= 60) {
@@ -548,7 +742,11 @@ async function build(env) {
         }
       }
     } catch (error) {
-      console.log('Liga omitida:', folder, String(error));
+      console.log(
+        'Liga omitida:',
+        folder,
+        String(error)
+      );
     }
   }
 
@@ -557,6 +755,7 @@ async function build(env) {
   const report = {
     day,
     generatedAt: new Date().toISOString(),
+    source,
     fixtures,
     picks: picks.slice(0, 5)
   };
@@ -572,7 +771,9 @@ async function build(env) {
 
   const message = picks.length
     ? `Oportunidades virtuales: ${picks.slice(0, 3)
-        .map(p => `${p.home} vs ${p.away} (${p.over25}% Más de 2.5)`)
+        .map(p =>
+          `${p.home} vs ${p.away} (${p.over25}% Más de 2.5)`
+        )
         .join('; ')}`
     : 'Hoy no hay recomendación que alcance el filtro del 60%.';
 
@@ -609,16 +810,23 @@ async function dashboardData(env, day) {
   return {
     ...(report
       ? JSON.parse(report.body)
-      : { day, fixtures: [], picks: [], generatedAt: null }),
+      : {
+          day,
+          fixtures: [],
+          picks: [],
+          generatedAt: null,
+          source: null
+        }),
     history: history.results || [],
     performance: await getPerformance(env),
     predictionHistory: predictions.results || [],
-    combinationPerformance: await getCombinationPerformance(env),
+    combinationPerformance:
+      await getCombinationPerformance(env),
     combinations: await getCombinations(env)
   };
 }
 
-/* Comprobar conexión con API-SPORTS */
+/* COMPROBAR CONEXIÓN CON API-SPORTS */
 
 async function sportsStatus(env) {
   if (!env.API_SPORTS_KEY) {
@@ -630,7 +838,7 @@ async function sportsStatus(env) {
 
   try {
     const response = await fetch(
-      'https://v3.football.api-sports.io/status',
+      `${API_BASE}status`,
       {
         headers: {
           'x-apisports-key': env.API_SPORTS_KEY
@@ -655,11 +863,16 @@ async function sportsStatus(env) {
   }
 }
 
+/* RUTAS DE LA APLICACIÓN */
+
 export default {
   async fetch(req, env) {
     const u = new URL(req.url);
 
-    if (u.pathname === '/api/sports-status' && req.method === 'GET') {
+    if (
+      u.pathname === '/api/sports-status' &&
+      req.method === 'GET'
+    ) {
       return sportsStatus(env);
     }
 
@@ -671,22 +884,35 @@ export default {
     }
 
     if (u.pathname === '/api/config') {
-      return Response.json({ vapidPublicKey: '' });
+      return Response.json({
+        vapidPublicKey: ''
+      });
     }
 
-    if (u.pathname === '/api/subscribe' && req.method === 'POST') {
+    if (
+      u.pathname === '/api/subscribe' &&
+      req.method === 'POST'
+    ) {
       return new Response(
         'Las notificaciones push todavía no están habilitadas.',
         { status: 503 }
       );
     }
 
-    if (u.pathname === '/api/today' && req.method === 'GET') {
+    if (
+      u.pathname === '/api/today' &&
+      req.method === 'GET'
+    ) {
       await ensureTables(env);
-      return Response.json(await dashboardData(env, pyDay()));
+      return Response.json(
+        await dashboardData(env, pyDay())
+      );
     }
 
-    if (u.pathname === '/api/performance' && req.method === 'GET') {
+    if (
+      u.pathname === '/api/performance' &&
+      req.method === 'GET'
+    ) {
       await ensureTables(env);
 
       return Response.json({
@@ -701,14 +927,16 @@ export default {
       if (req.method === 'GET') {
         return Response.json({
           combinations: await getCombinations(env),
-          performance: await getCombinationPerformance(env)
+          performance:
+            await getCombinationPerformance(env)
         });
       }
 
       if (req.method === 'POST') {
         try {
           const body = await req.json();
-          const combination = await createCombination(env, body);
+          const combination =
+            await createCombination(env, body);
 
           return Response.json({
             ok: true,
@@ -717,23 +945,44 @@ export default {
         } catch (error) {
           return Response.json({
             ok: false,
-            error: error.message || 'No se pudo guardar la combinación.'
+            error:
+              error.message ||
+              'No se pudo guardar la combinación.'
           }, { status: 400 });
         }
       }
 
-      return new Response('Method Not Allowed', { status: 405 });
+      return new Response(
+        'Method Not Allowed',
+        { status: 405 }
+      );
     }
 
-    if (u.pathname === '/api/run' && req.method === 'POST') {
+    if (
+      u.pathname === '/api/run' &&
+      req.method === 'POST'
+    ) {
       if (
         !env.ADMIN_TOKEN ||
-        req.headers.get('authorization') !== `Bearer ${env.ADMIN_TOKEN}`
+        req.headers.get('authorization') !==
+          `Bearer ${env.ADMIN_TOKEN}`
       ) {
-        return new Response('Unauthorized', { status: 401 });
+        return new Response(
+          'Unauthorized',
+          { status: 401 }
+        );
       }
 
-      return Response.json(await build(env));
+      try {
+        return Response.json(await build(env));
+      } catch (error) {
+        console.log('Error al generar informe:', String(error));
+
+        return Response.json({
+          ok: false,
+          error: 'No se pudo generar el informe.'
+        }, { status: 500 });
+      }
     }
 
     return env.ASSETS.fetch(req);
