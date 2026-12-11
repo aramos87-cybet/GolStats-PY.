@@ -112,7 +112,24 @@ const getLastDay = day => {
   return d.toISOString().slice(0, 10);
 };
 
-async function ensureTables(env) {
+async function ensureTables(env)
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS combinations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      legs TEXT NOT NULL,
+      combined_probability REAL NOT NULL,
+      fair_odds REAL NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TEXT NOT NULL,
+      settled_at TEXT
+    )
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE INDEX IF NOT EXISTS idx_combinations_status
+    ON combinations(status)
+  `).run();
+ {
   await env.DB.prepare(`
     CREATE TABLE IF NOT EXISTS predictions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
