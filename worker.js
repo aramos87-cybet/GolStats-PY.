@@ -210,35 +210,56 @@ async function settlePredictions(env, league, results) {
   }
 }
 
+
 async function getPerformance(env) {
   const result = await env.DB.prepare(`
-    SELECT category,status,COUNT(*) AS total
+    SELECT category, status, COUNT(*) AS total
     FROM predictions
-    GROUP BY category,status
+    GROUP BY category, status
   `).all();
 
   const stats = {
-    conservadora: { acertados: 0, fallados: 0, pendientes: 0, porcentaje: null },
-    mayor_riesgo: { acertados: 0, fallados: 0, pendientes: 0, porcentaje: null }
+    conservadora: {
+      acertados: 0,
+      fallados: 0,
+      pendientes: 0,
+      porcentaje: null,
+      evaluados: 0
+    },
+    mayor_riesgo: {
+      acertados: 0,
+      fallados: 0,
+      pendientes: 0,
+      porcentaje: null,
+      evaluados: 0
+    }
   };
 
   for (const row of result.results || []) {
     const s = stats[row.category];
-    if (s && Object.hasOwn(s, row.status)) {
-      s[row.status] = row.total;
+    if (!s) continue;
+
+    const estado = String(row.status).toLowerCase();
+
+    if (estado === "acertado" || estado === "acertados" || estado === "won") {
+      s.acertados += Number(row.total);
+    } else if (estado === "fallado" || estado === "fallados" || estado === "lost") {
+      s.fallados += Number(row.total);
+    } else if (estado === "pendiente" || estado === "pendientes" || estado === "pending") {
+      s.pendientes += Number(row.total);
     }
   }
 
   for (const s of Object.values(stats)) {
-    const evaluados = s.acertados + s.fallados;
-    s.porcentaje = evaluados
-      ? Math.round(s.acertados / evaluados * 100)
+    s.evaluados = s.acertados + s.fallados;
+    s.porcentaje = s.evaluados
+      ? Math.round((s.acertados / s.evaluados) * 100)
       : null;
-    s.evaluados = evaluados;
   }
 
   return stats;
 }
+
 
 async function build(env) {
   await ensureTables(env);
