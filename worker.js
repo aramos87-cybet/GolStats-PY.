@@ -411,6 +411,8 @@ async function build(env) {
         `${p.home} vs ${p.away} (${p.over25}% Más de 2.5)`
       ).join('; ')}`
     : 'Hoy no hay recomendación que alcance el filtro del 60%.';
+  // Mantener una sola alerta vigente por día: evita duplicados al refrescar el informe.
+  await env.DB.prepare(`DELETE FROM alerts WHERE day = ?`).bind(day).run();
   await env.DB.prepare(`INSERT INTO alerts(day,message,created_at) VALUES(?,?,?)`)
     .bind(day, message, new Date().toISOString()).run();
   return report;
@@ -418,16 +420,41 @@ async function build(env) {
 
 async function dashboardData(env, day) {
   const report = await env.DB.prepare(`SELECT body FROM reports WHERE day = ?`).bind(day).first();
-  const history = await env.DB.prepare(`SELECT day,message FROM alerts ORDER BY id DESC LIMIT 7`).all();
-  const predictions = await env.DB.prepare(`
-    SELECT league,match_date,home,away,over25,category,status,goals_home,goals_away
-    FROM predictions ORDER BY match_date DESC,id DESC LIMIT 50
+
+  // Una alerta por día en el panel, incluso si existen duplicados históricos.
+  const history = await env.DB.prepare(`
+    SELECT a.day, a.message FROM alerts a
+    WHERE a.id = (SELECT MAX(b.id) FROM alerts b WHERE b.day = a.day)
+    ORDER BY a.day DESC LIMIT 7
   `).all();
+
+  // Separar los partidos actuales y futuros de los resultados ya evaluados.
+  const current = await env.DB.prepare(`
+    SELECT league,match_date,home,away,over25,category,status,goals_home,goals_away
+    FROM predictions WHERE match_date = ? AND status = 'pending'
+    ORDER BY over25 DESC,id DESC LIMIT 50
+  `).bind(day).all();
+  const upcoming = await env.DB.prepare(`
+    SELECT league,match_date,home,away,over25,category,status,goals_home,goals_away
+    FROM predictions WHERE match_date > ? AND status = 'pending'
+    ORDER BY match_date ASC,over25 DESC LIMIT 50
+  `).bind(day).all();
+  const settled = await env.DB.prepare(`
+    SELECT league,match_date,home,away,over25,category,status,goals_home,goals_away
+    FROM predictions WHERE status IN ('acertado','fallado')
+    ORDER BY match_date DESC,id DESC LIMIT 50
+  `).all();
+
   return {
-    ...(report ? JSON.parse(report.body) : { day, fixtures: [], picks: [], generatedAt: null, source: null }),
+    ...(report ? JSON.parse(report.body) : {
+      day, fixtures: [], picks: [], generatedAt: null, source: null,
+      diagnostics: { fixturesCount: 0, qualifiedPicks: 0, minimumProbability: 60, model: 'Poisson' }
+    }),
     history: history.results || [],
+    currentPredictions: current.results || [],
+    upcomingPredictions: upcoming.results || [],
     performance: await getPerformance(env),
-    predictionHistory: predictions.results || [],
+    predictionHistory: settled.results || [],
     combinationPerformance: await getCombinationPerformance(env),
     combinations: await getCombinations(env)
   };
