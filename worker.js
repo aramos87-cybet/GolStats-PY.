@@ -45,23 +45,56 @@ const avg = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
 const fact = n => { let x = 1; for (let i = 2; i <= n; i++) x *= i; return x; };
 const pois = (k, l) => Math.exp(-l) * Math.pow(l, k) / fact(k);
 
+function normalizeTeamName(value) {
+  return String(value || '')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+    .replace(/\s+/g, ' ');
+}
+
 function predict(home, away, results) {
+  const homeKey = normalizeTeamName(home);
+  const awayKey = normalizeTeamName(away);
   const valid = x => x.ft_home !== '' && x.ft_away !== '' &&
     Number.isFinite(Number(x.ft_home)) && Number.isFinite(Number(x.ft_away));
-  const h = results.filter(x => x.home === home && valid(x)).slice(-8);
-  const a = results.filter(x => x.away === away && valid(x)).slice(-8);
+
+  // Comparación normalizada para evitar diferencias de tildes, mayúsculas
+  // y espacios entre API-SPORTS y los archivos históricos.
+  const homeMatches = results.filter(x =>
+    normalizeTeamName(x.home) === homeKey && valid(x));
+  const awayMatches = results.filter(x =>
+    normalizeTeamName(x.away) === awayKey && valid(x));
+
+  // Orden cronológico antes de tomar los últimos partidos disponibles.
+  const byDate = (a, b) => String(a.date || '').localeCompare(String(b.date || ''));
+  const h = homeMatches.sort(byDate).slice(-8);
+  const a = awayMatches.sort(byDate).slice(-8);
+
+  // No generar probabilidades con una muestra insuficiente.
   if (h.length < 4 || a.length < 4) return null;
+
   const lh = Math.max(0.25, Math.min(3.5,
-    (avg(h.map(x => Number(x.ft_home))) + avg(a.map(x => Number(x.ft_home)))) / 2));
+    (avg(h.map(x => Number(x.ft_home))) +
+     avg(a.map(x => Number(x.ft_home)))) / 2));
   const la = Math.max(0.25, Math.min(3.5,
-    (avg(a.map(x => Number(x.ft_away))) + avg(h.map(x => Number(x.ft_away)))) / 2));
+    (avg(a.map(x => Number(x.ft_away))) +
+     avg(h.map(x => Number(x.ft_away)))) / 2));
+
   let under = 0;
-  for (let i = 0; i <= 8; i++) for (let j = 0; j <= 8; j++)
-    if (i + j <= 2) under += pois(i, lh) * pois(j, la);
+  for (let i = 0; i <= 8; i++) {
+    for (let j = 0; j <= 8; j++) {
+      if (i + j <= 2) under += pois(i, lh) * pois(j, la);
+    }
+  }
+
   return {
     over25: Math.round((1 - under) * 100),
-    lambdaHome: +lh.toFixed(2), lambdaAway: +la.toFixed(2),
-    samplesHome: h.length, samplesAway: a.length
+    lambdaHome: +lh.toFixed(2),
+    lambdaAway: +la.toFixed(2),
+    samplesHome: h.length,
+    samplesAway: a.length,
+    model: 'Poisson',
+    note: 'Estimación estadística; no garantiza el resultado.'
   };
 }
 
@@ -163,7 +196,8 @@ async function apiFixtures(env, day) {
           source: 'API-SPORTS'
         };
       })
-      .filter(x => x.home && x.away && x.date === day && ['NS', 'TBD'].includes(x.status));
+      .filter(x => x.home && x.away && x.date === day && ['NS', 'TBD'].includes(x.status))
+      .sort((a, b) => String(a.time).localeCompare(String(b.time)));
 
     await env.DB.prepare(`
       INSERT OR REPLACE INTO api_fixtures_cache (day, body, created_at)
@@ -352,7 +386,22 @@ async function build(env) {
   }
 
   picks.sort((a, b) => b.over25 - a.over25);
-  const report = { day, generatedAt: new Date().toISOString(), source, fixtures, picks: picks.slice(0, 5) };
+  const report = {
+    day,
+    generatedAt: new Date().toISOString(),
+    source,
+    fixtures,
+    picks: picks.slice(0, 5),
+    diagnostics: {
+      fixturesCount: fixtures.length,
+      qualifiedPicks: picks.length,
+      minimumProbability: 60,
+      model: 'Poisson',
+      explanation: picks.length
+        ? 'Selecciones calculadas con al menos 4 resultados históricos por equipo.'
+        : 'No se generaron selecciones: faltan muestras históricas suficientes o ningún partido alcanzó el 60%.'
+    }
+  };
   await env.DB.prepare(`
     INSERT OR REPLACE INTO reports(day,body,created_at) VALUES(?,?,?)
   `).bind(day, JSON.stringify(report), report.generatedAt).run();
