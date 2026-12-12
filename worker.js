@@ -1,6 +1,4 @@
-from pathlib import Path
-
-code = r"""const LEAGUES = [
+const LEAGUES = [
   ['Premier League', 'ENG_1_premier-league', 39],
   ['La Liga', 'ESP_1_la-liga', 140],
   ['Serie A', 'ITA_1_serie-a', 135],
@@ -474,8 +472,3 @@ export default {
     ctx.waitUntil(build(env));
   }
 };
-"""
-
-path = Path("/mnt/data/worker.js")
-path.write_text(code, encoding="utf-8")
-print(f"Archivo creado: {path} | {len(code)} caracteres | {path.stat().st_size} bytes")
