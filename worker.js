@@ -580,7 +580,32 @@ export default {
       const day = url.searchParams.get('date') || pyDay();
       if (!/^\d{4}-\d{2}-\d{2}$/.test(day))
         return Response.json({ ok: false, error: 'Fecha inválida. Usá YYYY-MM-DD.' }, { status: 400 });
-      return Response.json(await apiOdds(env, day));
+      const [fixturesResult, oddsResult] = await Promise.all([
+        apiFixtures(env, day), apiOdds(env, day)
+      ]);
+      const oddsByFixture = new Map((oddsResult.items || []).map(item => [Number(item.fixtureId), item.bookmakers || []]));
+      const fixtures = (fixturesResult.fixtures || []).map(fixture => {
+        const realOdds = oddsByFixture.get(Number(fixture.fixtureId)) || [];
+        return { ...fixture, realOdds, oddsAvailable: realOdds.length > 0 };
+      });
+      return Response.json({
+        ok: !!fixturesResult.ok && !!oddsResult.ok,
+        date: day,
+        fixturesOk: !!fixturesResult.ok,
+        oddsOk: !!oddsResult.ok,
+        fixturesCount: fixtures.length,
+        fixturesWithOdds: fixtures.filter(f => f.oddsAvailable).length,
+        fixturesWithoutOdds: fixtures.filter(f => !f.oddsAvailable).length,
+        fixtures,
+        items: oddsResult.items || [],
+        cached: !!oddsResult.cached,
+        updatedAt: oddsResult.updatedAt || null,
+        message: fixtures.length === 0
+          ? 'No hay partidos programados en las ligas configuradas para esta fecha.'
+          : (oddsResult.items || []).length === 0
+            ? 'Se encontraron partidos, pero API-SPORTS todavía no publica cuotas para ellos.'
+            : 'Partidos y cuotas prepartido consultados. Algunos encuentros pueden no tener cuotas.'
+      });
     }
     if (url.pathname === '/api/health') return Response.json({ ok: true, app: 'GolStats PY' });
     if (url.pathname === '/api/config') return Response.json({ vapidPublicKey: '' });
