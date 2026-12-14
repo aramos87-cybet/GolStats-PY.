@@ -431,6 +431,12 @@ async function getCombinationPerformance(env) {
   }
   s.evaluadas = s.acertadas + s.falladas;
   s.porcentaje = s.evaluadas ? Math.round(s.acertadas / s.evaluadas * 100) : null;
+  // Alias compatibles con el panel web.
+  s.won = s.acertadas;
+  s.lost = s.falladas;
+  s.pending = s.pendientes;
+  s.evaluated = s.evaluadas;
+  s.hitRate = s.porcentaje;
   return s;
 }
 
@@ -608,7 +614,7 @@ export default {
       });
     }
     if (url.pathname === '/api/health') return Response.json({ ok: true, app: 'GolStats PY' });
-    if (url.pathname === '/api/config') return Response.json({ vapidPublicKey: '' });
+    if (url.pathname === '/api/config') return Response.json({ pushEnabled: false, vapidPublicKey: '', message: 'Notificaciones push pendientes de configurar en Cloudflare.' });
     if (url.pathname === '/api/subscribe' && req.method === 'POST')
       return new Response('Las notificaciones push todavía no están habilitadas.', { status: 503 });
 
