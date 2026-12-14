@@ -135,6 +135,57 @@ async function ensureTables(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS api_fixtures_cache (
     day TEXT PRIMARY KEY, body TEXT NOT NULL, created_at TEXT NOT NULL
   )`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS api_catalog_cache (
+    catalog TEXT PRIMARY KEY, body TEXT NOT NULL, created_at TEXT NOT NULL
+  )`).run();
+}
+
+// Catálogos oficiales: cada uno se consulta como máximo una vez al día.
+async function apiCatalog(env, catalog) {
+  if (!['bookmakers', 'bets'].includes(catalog))
+    return { ok: false, error: 'Catálogo no válido', items: [] };
+  if (!env.API_SPORTS_KEY)
+    return { ok: false, error: 'Falta configurar API_SPORTS_KEY', items: [] };
+
+  const cached = await env.DB.prepare(
+    `SELECT body, created_at FROM api_catalog_cache WHERE catalog=?`
+  ).bind(catalog).first();
+  if (cached) {
+    const age = Date.now() - Date.parse(cached.created_at);
+    if (Number.isFinite(age) && age < 24 * 60 * 60 * 1000) {
+      try { return { ok: true, cached: true, items: JSON.parse(cached.body), updatedAt: cached.created_at }; }
+      catch { /* caché inválida: volver a consultar */ }
+    }
+  }
+
+  try {
+    const response = await fetch(`${API_BASE}odds/${catalog}`, {
+      headers: { 'x-apisports-key': env.API_SPORTS_KEY }
+    });
+    const data = await response.json();
+    if (!response.ok || (data.errors && Object.keys(data.errors).length))
+      return { ok: false, error: data.errors || `HTTP ${response.status}`, items: [] };
+    if (!Array.isArray(data.response))
+      return { ok: false, error: 'Respuesta inesperada de API-SPORTS', items: [] };
+    const items = data.response.map(item => ({
+      id: Number(item.id), name: String(item.name || item.label || '')
+    })).filter(item => Number.isInteger(item.id) && item.name);
+    const now = new Date().toISOString();
+    await env.DB.prepare(`INSERT OR REPLACE INTO api_catalog_cache(catalog,body,created_at) VALUES(?,?,?)`)
+      .bind(catalog, JSON.stringify(items), now).run();
+    return { ok: true, cached: false, items, updatedAt: now };
+  } catch (error) {
+    console.log(`Error catálogo ${catalog}:`, String(error));
+    return { ok: false, error: 'No se pudo consultar API-SPORTS', items: [] };
+  }
+}
+
+async function apiCatalogs(env) {
+  const [bookmakers, markets] = await Promise.all([
+    apiCatalog(env, 'bookmakers'), apiCatalog(env, 'bets')
+  ]);
+  return { ok: bookmakers.ok && markets.ok, bookmakers, markets,
+    note: 'Los identificadores se utilizan como filtros en /odds para consultar cuotas pre-partido.' };
 }
 
 async function apiFixtures(env, day) {
@@ -335,6 +386,7 @@ async function build(env) {
   await ensureTables(env);
   const day = pyDay(), lastDay = addDays(day, 6);
   const api = await apiFixtures(env, day);
+  const catalogs = await apiCatalogs(env);
   const fixtures = api.ok ? api.fixtures : [];
   const picks = [];
   const source = api.ok ? 'API-SPORTS' : 'CSV de respaldo';
@@ -366,6 +418,8 @@ async function build(env) {
   picks.sort((a, b) => b.over25 - a.over25);
   const report = {
     day, generatedAt: new Date().toISOString(), source, fixtures,
+    catalogs: { ok: catalogs.ok, bookmakersCount: catalogs.bookmakers.items.length,
+      marketsCount: catalogs.markets.items.length, updatedAt: catalogs.bookmakers.updatedAt || catalogs.markets.updatedAt || null },
     picks: picks.slice(0, 5),
     diagnostics: {
       fixturesCount: fixtures.length, qualifiedPicks: picks.length,
@@ -459,6 +513,10 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (url.pathname === '/api/sports-status' && req.method === 'GET') return sportsStatus(env);
+    if (url.pathname === '/api/catalogs' && req.method === 'GET') {
+      await ensureTables(env);
+      return Response.json(await apiCatalogs(env));
+    }
     if (url.pathname === '/api/health') return Response.json({ ok: true, app: 'GolStats PY' });
     if (url.pathname === '/api/config') return Response.json({ vapidPublicKey: '' });
     if (url.pathname === '/api/subscribe' && req.method === 'POST')
