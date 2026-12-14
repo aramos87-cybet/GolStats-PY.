@@ -138,6 +138,9 @@ async function ensureTables(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS api_catalog_cache (
     catalog TEXT PRIMARY KEY, body TEXT NOT NULL, created_at TEXT NOT NULL
   )`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS api_odds_cache (
+    day TEXT PRIMARY KEY, body TEXT NOT NULL, created_at TEXT NOT NULL
+  )`).run();
 }
 
 // Catálogos oficiales: cada uno se consulta como máximo una vez al día.
@@ -186,6 +189,55 @@ async function apiCatalogs(env) {
   ]);
   return { ok: bookmakers.ok && markets.ok, bookmakers, markets,
     note: 'Los identificadores se utilizan como filtros en /odds para consultar cuotas pre-partido.' };
+}
+
+// Cuotas prepartido: caché de 3 horas según la frecuencia oficial de API-SPORTS.
+async function apiOdds(env, day) {
+  if (!env.API_SPORTS_KEY) return { ok: false, error: 'API no configurada', items: [] };
+  const cached = await env.DB.prepare(
+    `SELECT body, created_at FROM api_odds_cache WHERE day=?`
+  ).bind(day).first();
+  if (cached) {
+    const age = Date.now() - Date.parse(cached.created_at);
+    if (Number.isFinite(age) && age < 3 * 60 * 60 * 1000) {
+      try { return { ok: true, cached: true, items: JSON.parse(cached.body), updatedAt: cached.created_at }; }
+      catch { /* caché inválida */ }
+    }
+  }
+  try {
+    const url = new URL(`${API_BASE}odds`);
+    url.searchParams.set('date', day);
+    url.searchParams.set('timezone', 'America/Asuncion');
+    const response = await fetch(url, { headers: { 'x-apisports-key': env.API_SPORTS_KEY } });
+    const data = await response.json();
+    if (!response.ok || (data.errors && Object.keys(data.errors).length))
+      return { ok: false, error: data.errors || `HTTP ${response.status}`, items: [] };
+    if (!Array.isArray(data.response))
+      return { ok: false, error: 'Respuesta inesperada de cuotas', items: [] };
+
+    const items = data.response.map(entry => {
+      const fixtureId = Number(entry.fixture?.id);
+      const bookmakers = (entry.bookmakers || []).map(book => ({
+        id: Number(book.id), name: String(book.name || ''),
+        markets: (book.bets || []).filter(bet => /over\/under|goals over|goles más\/menos/i.test(bet.name || ''))
+          .map(bet => ({
+            id: Number(bet.id), name: String(bet.name || ''),
+            values: (bet.values || []).filter(v => /^(over|más de)$/i.test(String(v.value || '').trim()) &&
+              /(^|[^0-9])2[.,]5([^0-9]|$)/.test(String(v.handicap || v.value || '')))
+              .map(v => ({ selection: String(v.value || ''), handicap: String(v.handicap || ''), odd: Number(v.odd) }))
+              .filter(v => Number.isFinite(v.odd) && v.odd > 1)
+          })).filter(m => m.values.length)
+      })).filter(b => b.markets.length);
+      return { fixtureId, bookmakers };
+    }).filter(x => Number.isInteger(x.fixtureId) && x.bookmakers.length);
+    const now = new Date().toISOString();
+    await env.DB.prepare(`INSERT OR REPLACE INTO api_odds_cache(day,body,created_at) VALUES(?,?,?)`)
+      .bind(day, JSON.stringify(items), now).run();
+    return { ok: true, cached: false, items, updatedAt: now };
+  } catch (error) {
+    console.log('Error cuotas:', String(error));
+    return { ok: false, error: 'No se pudieron consultar las cuotas', items: [] };
+  }
 }
 
 async function apiFixtures(env, day) {
@@ -387,6 +439,8 @@ async function build(env) {
   const day = pyDay(), lastDay = addDays(day, 6);
   const api = await apiFixtures(env, day);
   const catalogs = await apiCatalogs(env);
+  const odds = api.ok ? await apiOdds(env, day) : { ok: false, items: [], error: 'Fixtures no disponibles' };
+  const oddsByFixture = new Map(odds.items.map(item => [item.fixtureId, item.bookmakers]));
   const fixtures = api.ok ? api.fixtures : [];
   const picks = [];
   const source = api.ok ? 'API-SPORTS' : 'CSV de respaldo';
@@ -405,7 +459,9 @@ async function build(env) {
       for (const fixture of leagueFixtures) {
         const model = predict(fixture.home, fixture.away, results);
         if (model && model.over25 >= 60) {
-          const p = { league, ...fixture, ...model, fairOdds: (100 / model.over25).toFixed(2) };
+          const p = { league, ...fixture, ...model, fairOdds: (100 / model.over25).toFixed(2),
+            realOdds: fixture.fixtureId ? (oddsByFixture.get(Number(fixture.fixtureId)) || []) : [],
+            oddsAvailable: !!(fixture.fixtureId && oddsByFixture.has(Number(fixture.fixtureId))) };
           picks.push(p);
           await savePrediction(env, p, day);
         }
@@ -420,6 +476,8 @@ async function build(env) {
     day, generatedAt: new Date().toISOString(), source, fixtures,
     catalogs: { ok: catalogs.ok, bookmakersCount: catalogs.bookmakers.items.length,
       marketsCount: catalogs.markets.items.length, updatedAt: catalogs.bookmakers.updatedAt || catalogs.markets.updatedAt || null },
+    odds: { ok: odds.ok, fixturesWithOdds: odds.items.length, cached: !!odds.cached, updatedAt: odds.updatedAt || null,
+      message: odds.ok ? 'Cuotas prepartido consultadas; pueden no estar disponibles para todos los partidos.' : 'Cuotas no disponibles: ' + String(odds.error || 'sin datos') },
     picks: picks.slice(0, 5),
     diagnostics: {
       fixturesCount: fixtures.length, qualifiedPicks: picks.length,
@@ -516,6 +574,13 @@ export default {
     if (url.pathname === '/api/catalogs' && req.method === 'GET') {
       await ensureTables(env);
       return Response.json(await apiCatalogs(env));
+    }
+    if (url.pathname === '/api/odds' && req.method === 'GET') {
+      await ensureTables(env);
+      const day = url.searchParams.get('date') || pyDay();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(day))
+        return Response.json({ ok: false, error: 'Fecha inválida. Usá YYYY-MM-DD.' }, { status: 400 });
+      return Response.json(await apiOdds(env, day));
     }
     if (url.pathname === '/api/health') return Response.json({ ok: true, app: 'GolStats PY' });
     if (url.pathname === '/api/config') return Response.json({ vapidPublicKey: '' });
