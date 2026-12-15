@@ -138,7 +138,7 @@ async function ensureTables(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS api_catalog_cache (
     catalog TEXT PRIMARY KEY, body TEXT NOT NULL, created_at TEXT NOT NULL
   )`).run();
-  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS api_odds_cache (
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS api_results_cache (
     day TEXT PRIMARY KEY, body TEXT NOT NULL, created_at TEXT NOT NULL
   )`).run();
 }
@@ -189,55 +189,6 @@ async function apiCatalogs(env) {
   ]);
   return { ok: bookmakers.ok && markets.ok, bookmakers, markets,
     note: 'Los identificadores se utilizan como filtros en /odds para consultar cuotas pre-partido.' };
-}
-
-// Cuotas prepartido: caché de 3 horas según la frecuencia oficial de API-SPORTS.
-async function apiOdds(env, day) {
-  if (!env.API_SPORTS_KEY) return { ok: false, error: 'API no configurada', items: [] };
-  const cached = await env.DB.prepare(
-    `SELECT body, created_at FROM api_odds_cache WHERE day=?`
-  ).bind(day).first();
-  if (cached) {
-    const age = Date.now() - Date.parse(cached.created_at);
-    if (Number.isFinite(age) && age < 3 * 60 * 60 * 1000) {
-      try { return { ok: true, cached: true, items: JSON.parse(cached.body), updatedAt: cached.created_at }; }
-      catch { /* caché inválida */ }
-    }
-  }
-  try {
-    const url = new URL(`${API_BASE}odds`);
-    url.searchParams.set('date', day);
-    url.searchParams.set('timezone', 'America/Asuncion');
-    const response = await fetch(url, { headers: { 'x-apisports-key': env.API_SPORTS_KEY } });
-    const data = await response.json();
-    if (!response.ok || (data.errors && Object.keys(data.errors).length))
-      return { ok: false, error: data.errors || `HTTP ${response.status}`, items: [] };
-    if (!Array.isArray(data.response))
-      return { ok: false, error: 'Respuesta inesperada de cuotas', items: [] };
-
-    const items = data.response.map(entry => {
-      const fixtureId = Number(entry.fixture?.id);
-      const bookmakers = (entry.bookmakers || []).map(book => ({
-        id: Number(book.id), name: String(book.name || ''),
-        markets: (book.bets || []).filter(bet => /over\/under|goals over|goles más\/menos/i.test(bet.name || ''))
-          .map(bet => ({
-            id: Number(bet.id), name: String(bet.name || ''),
-            values: (bet.values || []).filter(v => /^(over|más de)$/i.test(String(v.value || '').trim()) &&
-              /(^|[^0-9])2[.,]5([^0-9]|$)/.test(String(v.handicap || v.value || '')))
-              .map(v => ({ selection: String(v.value || ''), handicap: String(v.handicap || ''), odd: Number(v.odd) }))
-              .filter(v => Number.isFinite(v.odd) && v.odd > 1)
-          })).filter(m => m.values.length)
-      })).filter(b => b.markets.length);
-      return { fixtureId, bookmakers };
-    }).filter(x => Number.isInteger(x.fixtureId) && x.bookmakers.length);
-    const now = new Date().toISOString();
-    await env.DB.prepare(`INSERT OR REPLACE INTO api_odds_cache(day,body,created_at) VALUES(?,?,?)`)
-      .bind(day, JSON.stringify(items), now).run();
-    return { ok: true, cached: false, items, updatedAt: now };
-  } catch (error) {
-    console.log('Error cuotas:', String(error));
-    return { ok: false, error: 'No se pudieron consultar las cuotas', items: [] };
-  }
 }
 
 async function apiFixtures(env, day) {
@@ -293,6 +244,129 @@ async function apiFixtures(env, day) {
     console.log('Error API-SPORTS:', String(error));
     return { ok: false, error: 'No se pudo consultar API-SPORTS', fixtures: [] };
   }
+}
+
+
+// Resultados oficiales de API-SPORTS. Caché breve para evitar consumir cuota en cada visita.
+const FINAL_STATUSES = new Set(['FT', 'AET', 'PEN']);
+const RESULT_CACHE_MS = 10 * 60 * 1000;
+
+async function apiFinalResults(env, day) {
+  if (!env.API_SPORTS_KEY) return { ok: false, fixtures: [] };
+  const cached = await env.DB.prepare(
+    `SELECT body,created_at FROM api_results_cache WHERE day=?`
+  ).bind(day).first();
+  if (cached) {
+    const age = Date.now() - Date.parse(cached.created_at);
+    if (Number.isFinite(age) && age >= 0 && age < RESULT_CACHE_MS) {
+      try { return { ok: true, cached: true, fixtures: JSON.parse(cached.body) }; }
+      catch { /* caché dañada: consultar API */ }
+    }
+  }
+  try {
+    const url = new URL(`${API_BASE}fixtures`);
+    url.searchParams.set('date', day);
+    url.searchParams.set('timezone', 'America/Asuncion');
+    const response = await fetch(url, { headers: { 'x-apisports-key': env.API_SPORTS_KEY } });
+    const data = await response.json();
+    if (!response.ok || (data.errors && Object.keys(data.errors).length)) {
+      console.log('API-SPORTS resultados:', JSON.stringify(data.errors || response.status));
+      return { ok: false, fixtures: [] };
+    }
+    const leagueMap = new Map(LEAGUES.map(([name, , id]) => [Number(id), name]));
+    const fixtures = (Array.isArray(data.response) ? data.response : [])
+      .filter(x => leagueMap.has(Number(x.league?.id)) && FINAL_STATUSES.has(x.fixture?.status?.short))
+      .filter(x => Number.isInteger(x.goals?.home) && Number.isInteger(x.goals?.away))
+      .map(x => ({
+        league: leagueMap.get(Number(x.league.id)),
+        date: x.fixture?.date ? localDate(x.fixture.date) : day,
+        home: x.teams?.home?.name || '', away: x.teams?.away?.name || '',
+        goalsHome: x.goals.home, goalsAway: x.goals.away,
+        fixtureId: x.fixture?.id || null, status: x.fixture?.status?.short || ''
+      })).filter(x => x.home && x.away && x.date === day);
+    const now = new Date().toISOString();
+    await env.DB.prepare(`INSERT OR REPLACE INTO api_results_cache(day,body,created_at) VALUES(?,?,?)`)
+      .bind(day, JSON.stringify(fixtures), now).run();
+    return { ok: true, cached: false, fixtures };
+  } catch (error) {
+    console.log('Error consultando resultados oficiales:', String(error));
+    return { ok: false, fixtures: [] };
+  }
+}
+
+async function settleAllPending(env) {
+  await ensureTables(env);
+  const predRows = await env.DB.prepare(
+    `SELECT id,league,match_date,home,away FROM predictions WHERE status='pending'`
+  ).all();
+  const comboRows = await env.DB.prepare(
+    `SELECT id,legs FROM combinations WHERE status='pending'`
+  ).all();
+  const pendingPredictions = predRows.results || [];
+  const pendingCombinations = comboRows.results || [];
+  const targets = new Map();
+  const addTarget = (league, date, home, away, ref) => {
+    if (!league || !date || !home || !away) return;
+    const k = `${league}|${date}`;
+    if (!targets.has(k)) targets.set(k, { league, date, matches: [] });
+    targets.get(k).matches.push({ home, away, ref });
+  };
+  for (const p of pendingPredictions) addTarget(p.league, p.match_date, p.home, p.away, p);
+  const parsedCombinations = [];
+  for (const row of pendingCombinations) {
+    try {
+      const legs = JSON.parse(row.legs).map(normalizeLeg);
+      parsedCombinations.push({ row, legs });
+      for (const leg of legs) if (leg.status === 'pending')
+        addTarget(leg.league, leg.date, leg.home, leg.away, null);
+    } catch (error) { console.log('Combinación inválida', row.id, String(error)); }
+  }
+
+  const resultsByDay = new Map();
+  // Limitar consultas por ejecución: se priorizan las fechas más recientes.
+  const dates = [...new Set([...targets.values()].map(x => x.date))].sort().reverse().slice(0, 20);
+  for (const date of dates) {
+    const result = await apiFinalResults(env, date);
+    if (result.ok) resultsByDay.set(date, result.fixtures);
+  }
+  let predictionsSettled = 0, combinationsSettled = 0;
+  const findResult = (league, date, home, away) => (resultsByDay.get(date) || []).find(x =>
+    x.league === league && normalizeTeamName(x.home) === normalizeTeamName(home) &&
+    normalizeTeamName(x.away) === normalizeTeamName(away));
+
+  for (const p of pendingPredictions) {
+    const r = findResult(p.league, p.match_date, p.home, p.away);
+    if (!r) continue;
+    const status = r.goalsHome + r.goalsAway >= 3 ? 'acertado' : 'fallado';
+    const update = await env.DB.prepare(`UPDATE predictions SET status=?,goals_home=?,goals_away=?,settled_at=?
+      WHERE id=? AND status='pending'`)
+      .bind(status, r.goalsHome, r.goalsAway, new Date().toISOString(), p.id).run();
+    predictionsSettled += update.meta?.changes || 0;
+  }
+
+  for (const item of parsedCombinations) {
+    let changed = false;
+    for (const leg of item.legs) {
+      if (leg.status !== 'pending') continue;
+      const r = findResult(leg.league, leg.date, leg.home, leg.away);
+      if (!r) continue;
+      leg.goalsHome = r.goalsHome;
+      leg.goalsAway = r.goalsAway;
+      leg.status = r.goalsHome + r.goalsAway >= 3 ? 'acertado' : 'fallado';
+      changed = true;
+    }
+    const failed = item.legs.some(x => x.status === 'fallado');
+    const complete = item.legs.length > 0 && item.legs.every(x => ['acertado', 'fallado'].includes(x.status));
+    const status = failed ? 'fallado' : complete ? 'acertado' : 'pending';
+    if (!changed && status === 'pending') continue;
+    const now = new Date().toISOString();
+    const update = await env.DB.prepare(`UPDATE combinations SET legs=?,status=?,
+      settled_at=CASE WHEN ?='pending' THEN NULL ELSE COALESCE(settled_at,?) END
+      WHERE id=? AND status='pending'`)
+      .bind(JSON.stringify(item.legs), status, status, now, item.row.id).run();
+    combinationsSettled += update.meta?.changes || 0;
+  }
+  return { ok: true, predictionsSettled, combinationsSettled, datesChecked: dates.length };
 }
 
 async function savePrediction(env, p, day) {
@@ -431,22 +505,15 @@ async function getCombinationPerformance(env) {
   }
   s.evaluadas = s.acertadas + s.falladas;
   s.porcentaje = s.evaluadas ? Math.round(s.acertadas / s.evaluadas * 100) : null;
-  // Alias compatibles con el panel web.
-  s.won = s.acertadas;
-  s.lost = s.falladas;
-  s.pending = s.pendientes;
-  s.evaluated = s.evaluadas;
-  s.hitRate = s.porcentaje;
   return s;
 }
 
 async function build(env) {
   await ensureTables(env);
+  await settleAllPending(env);
   const day = pyDay(), lastDay = addDays(day, 6);
   const api = await apiFixtures(env, day);
   const catalogs = await apiCatalogs(env);
-  const odds = api.ok ? await apiOdds(env, day) : { ok: false, items: [], error: 'Fixtures no disponibles' };
-  const oddsByFixture = new Map(odds.items.map(item => [item.fixtureId, item.bookmakers]));
   const fixtures = api.ok ? api.fixtures : [];
   const picks = [];
   const source = api.ok ? 'API-SPORTS' : 'CSV de respaldo';
@@ -454,8 +521,6 @@ async function build(env) {
   for (const [league, folder] of LEAGUES) {
     try {
       const results = await csv(folder, 'results');
-      await settlePredictions(env, league, results);
-      await settleCombinations(env, league, results);
       let leagueFixtures = api.ok ? fixtures.filter(x => x.league === league) : [];
       if (!api.ok) {
         const future = await csv(folder, 'fixtures');
@@ -465,9 +530,7 @@ async function build(env) {
       for (const fixture of leagueFixtures) {
         const model = predict(fixture.home, fixture.away, results);
         if (model && model.over25 >= 60) {
-          const p = { league, ...fixture, ...model, fairOdds: (100 / model.over25).toFixed(2),
-            realOdds: fixture.fixtureId ? (oddsByFixture.get(Number(fixture.fixtureId)) || []) : [],
-            oddsAvailable: !!(fixture.fixtureId && oddsByFixture.has(Number(fixture.fixtureId))) };
+          const p = { league, ...fixture, ...model, fairOdds: (100 / model.over25).toFixed(2) };
           picks.push(p);
           await savePrediction(env, p, day);
         }
@@ -482,8 +545,6 @@ async function build(env) {
     day, generatedAt: new Date().toISOString(), source, fixtures,
     catalogs: { ok: catalogs.ok, bookmakersCount: catalogs.bookmakers.items.length,
       marketsCount: catalogs.markets.items.length, updatedAt: catalogs.bookmakers.updatedAt || catalogs.markets.updatedAt || null },
-    odds: { ok: odds.ok, fixturesWithOdds: odds.items.length, cached: !!odds.cached, updatedAt: odds.updatedAt || null,
-      message: odds.ok ? 'Cuotas prepartido consultadas; pueden no estar disponibles para todos los partidos.' : 'Cuotas no disponibles: ' + String(odds.error || 'sin datos') },
     picks: picks.slice(0, 5),
     diagnostics: {
       fixturesCount: fixtures.length, qualifiedPicks: picks.length,
@@ -581,45 +642,14 @@ export default {
       await ensureTables(env);
       return Response.json(await apiCatalogs(env));
     }
-    if (url.pathname === '/api/odds' && req.method === 'GET') {
-      await ensureTables(env);
-      const day = url.searchParams.get('date') || pyDay();
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(day))
-        return Response.json({ ok: false, error: 'Fecha inválida. Usá YYYY-MM-DD.' }, { status: 400 });
-      const [fixturesResult, oddsResult] = await Promise.all([
-        apiFixtures(env, day), apiOdds(env, day)
-      ]);
-      const oddsByFixture = new Map((oddsResult.items || []).map(item => [Number(item.fixtureId), item.bookmakers || []]));
-      const fixtures = (fixturesResult.fixtures || []).map(fixture => {
-        const realOdds = oddsByFixture.get(Number(fixture.fixtureId)) || [];
-        return { ...fixture, realOdds, oddsAvailable: realOdds.length > 0 };
-      });
-      return Response.json({
-        ok: !!fixturesResult.ok && !!oddsResult.ok,
-        date: day,
-        fixturesOk: !!fixturesResult.ok,
-        oddsOk: !!oddsResult.ok,
-        fixturesCount: fixtures.length,
-        fixturesWithOdds: fixtures.filter(f => f.oddsAvailable).length,
-        fixturesWithoutOdds: fixtures.filter(f => !f.oddsAvailable).length,
-        fixtures,
-        items: oddsResult.items || [],
-        cached: !!oddsResult.cached,
-        updatedAt: oddsResult.updatedAt || null,
-        message: fixtures.length === 0
-          ? 'No hay partidos programados en las ligas configuradas para esta fecha.'
-          : (oddsResult.items || []).length === 0
-            ? 'Se encontraron partidos, pero API-SPORTS todavía no publica cuotas para ellos.'
-            : 'Partidos y cuotas prepartido consultados. Algunos encuentros pueden no tener cuotas.'
-      });
-    }
     if (url.pathname === '/api/health') return Response.json({ ok: true, app: 'GolStats PY' });
-    if (url.pathname === '/api/config') return Response.json({ pushEnabled: false, vapidPublicKey: '', message: 'Notificaciones push pendientes de configurar en Cloudflare.' });
+    if (url.pathname === '/api/config') return Response.json({ vapidPublicKey: '' });
     if (url.pathname === '/api/subscribe' && req.method === 'POST')
       return new Response('Las notificaciones push todavía no están habilitadas.', { status: 503 });
 
     if (url.pathname === '/api/today' && req.method === 'GET') {
       await ensureTables(env);
+      await settleAllPending(env);
       const day = pyDay();
       const existing = await env.DB.prepare(`SELECT created_at FROM reports WHERE day=?`).bind(day).first();
       let refresh = !existing;
@@ -636,16 +666,20 @@ export default {
 
     if (url.pathname === '/api/performance' && req.method === 'GET') {
       await ensureTables(env);
+      await settleAllPending(env);
       return Response.json({ predictions: await getPerformance(env),
         combinations: await getCombinationPerformance(env) });
     }
 
     if (url.pathname === '/api/combinations') {
       await ensureTables(env);
-      if (req.method === 'GET') return Response.json({
+      if (req.method === 'GET') {
+        await settleAllPending(env);
+        return Response.json({
         combinations: await getCombinations(env),
         performance: await getCombinationPerformance(env)
       });
+      }
       if (req.method === 'POST') {
         try {
           const value = await createCombination(env, await req.json());
@@ -655,6 +689,16 @@ export default {
         }
       }
       return new Response('Method Not Allowed', { status: 405 });
+    }
+
+    if (url.pathname === '/api/settle' && req.method === 'POST') {
+      if (!env.ADMIN_TOKEN || req.headers.get('authorization') !== `Bearer ${env.ADMIN_TOKEN}`)
+        return new Response('Unauthorized', { status: 401 });
+      try { return Response.json(await settleAllPending(env)); }
+      catch (error) {
+        console.log('Error al liquidar resultados:', String(error));
+        return Response.json({ ok: false, error: 'No se pudieron actualizar los resultados.' }, { status: 500 });
+      }
     }
 
     if (url.pathname === '/api/run' && req.method === 'POST') {
