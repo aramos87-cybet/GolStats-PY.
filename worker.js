@@ -369,6 +369,60 @@ async function settleAllPending(env) {
   return { ok: true, predictionsSettled, combinationsSettled, datesChecked: dates.length };
 }
 
+
+// Limpieza conservadora: conserva registros liquidados y elimina duplicados
+// equivalentes; las predicciones pendientes vencidas se eliminan solo después
+// de intentar liquidarlas con resultados oficiales.
+async function cleanupPredictions(env) {
+  const day = pyDay();
+  const rows = await env.DB.prepare(`SELECT id,league,match_date,home,away,status,goals_home,goals_away,settled_at,created_at FROM predictions ORDER BY id ASC`).all();
+  const groups = new Map();
+  for (const row of rows.results || []) {
+    const signature = key(row.league, row.match_date, row.home, row.away);
+    if (!groups.has(signature)) groups.set(signature, []);
+    groups.get(signature).push(row);
+  }
+  let duplicatesRemoved = 0, expiredPendingRemoved = 0;
+  for (const group of groups.values()) {
+    const settled = group.filter(x => ['acertado','fallado'].includes(String(x.status).toLowerCase()));
+    const keep = settled.length
+      ? settled.sort((a,b) => Number(b.goals_home !== null && b.goals_away !== null) - Number(a.goals_home !== null && a.goals_away !== null) || a.id-b.id)[0]
+      : group[0];
+    for (const row of group) {
+      if (row.id === keep.id) continue;
+      await env.DB.prepare(`DELETE FROM predictions WHERE id=?`).bind(row.id).run();
+      duplicatesRemoved++;
+    }
+  }
+  const expired = await env.DB.prepare(`SELECT id FROM predictions WHERE status='pending' AND match_date < ?`).bind(day).all();
+  for (const row of expired.results || []) {
+    await env.DB.prepare(`DELETE FROM predictions WHERE id=? AND status='pending'`).bind(row.id).run();
+    expiredPendingRemoved++;
+  }
+
+  const combos = await env.DB.prepare(`SELECT id,legs,status FROM combinations ORDER BY CASE WHEN status IN ('acertado','fallado') THEN 0 ELSE 1 END, id ASC`).all();
+  const seen = new Set();
+  let duplicateCombinationsRemoved = 0, expiredCombinationsRemoved = 0;
+  for (const row of combos.results || []) {
+    let legs;
+    try { legs = JSON.parse(row.legs).map(normalizeLeg); } catch { continue; }
+    const signature = legs.map(x => key(x.league,x.date,x.home,x.away)).join('||');
+    if (seen.has(signature)) {
+      await env.DB.prepare(`DELETE FROM combinations WHERE id=?`).bind(row.id).run();
+      duplicateCombinationsRemoved++;
+      continue;
+    }
+    seen.add(signature);
+    const expiredPending = String(row.status).toLowerCase() === 'pending' &&
+      legs.some(x => x.status === 'pending' && x.date && x.date < day);
+    if (expiredPending) {
+      await env.DB.prepare(`DELETE FROM combinations WHERE id=? AND status='pending'`).bind(row.id).run();
+      expiredCombinationsRemoved++;
+    }
+  }
+  return { duplicatesRemoved, expiredPendingRemoved, duplicateCombinationsRemoved, expiredCombinationsRemoved };
+}
+
 async function savePrediction(env, p, day) {
   const category = Number(p.over25) >= 70 ? 'conservadora' : 'mayor_riesgo';
   await env.DB.prepare(`INSERT OR IGNORE INTO predictions
@@ -511,22 +565,18 @@ async function getCombinationPerformance(env) {
 async function build(env) {
   await ensureTables(env);
   await settleAllPending(env);
-  const day = pyDay(), lastDay = addDays(day, 6);
+  await cleanupPredictions(env);
+  const day = pyDay();
   const api = await apiFixtures(env, day);
   const catalogs = await apiCatalogs(env);
   const fixtures = api.ok ? api.fixtures : [];
   const picks = [];
-  const source = api.ok ? 'API-SPORTS' : 'CSV de respaldo';
+  const source = api.ok ? 'API-SPORTS' : 'API-SPORTS no disponible';
 
   for (const [league, folder] of LEAGUES) {
     try {
       const results = await csv(folder, 'results');
-      let leagueFixtures = api.ok ? fixtures.filter(x => x.league === league) : [];
-      if (!api.ok) {
-        const future = await csv(folder, 'fixtures');
-        leagueFixtures = future.filter(x => x.date >= day && x.date <= lastDay)
-          .map(x => ({ league, ...x, source: 'CSV de respaldo' }));
-      }
+      const leagueFixtures = api.ok ? fixtures.filter(x => x.league === league) : [];
       for (const fixture of leagueFixtures) {
         const model = predict(fixture.home, fixture.away, results);
         if (model && model.over25 >= 60) {
@@ -549,9 +599,11 @@ async function build(env) {
     diagnostics: {
       fixturesCount: fixtures.length, qualifiedPicks: picks.length,
       minimumProbability: 60, model: 'Poisson',
-      explanation: picks.length
-        ? 'Selecciones calculadas con al menos 4 resultados históricos por equipo.'
-        : 'No se generaron selecciones: faltan muestras históricas suficientes o ningún partido alcanzó el 60%.'
+      explanation: !api.ok
+        ? 'API-SPORTS no respondió correctamente. No se usan partidos del CSV para generar predicciones.'
+        : picks.length
+          ? 'Selecciones oficiales calculadas con al menos 4 resultados históricos por equipo.'
+          : 'No se generaron selecciones: faltan muestras históricas suficientes o ningún partido alcanzó el 60%.'
     }
   };
   await env.DB.prepare(`INSERT OR REPLACE INTO reports(day,body,created_at) VALUES(?,?,?)`)
@@ -650,6 +702,7 @@ export default {
     if (url.pathname === '/api/today' && req.method === 'GET') {
       await ensureTables(env);
       await settleAllPending(env);
+      const cleanup = await cleanupPredictions(env);
       const day = pyDay();
       const existing = await env.DB.prepare(`SELECT created_at FROM reports WHERE day=?`).bind(day).first();
       let refresh = !existing;
@@ -661,13 +714,16 @@ export default {
         try { await build(env); }
         catch (error) { console.log('Error al actualizar informe:', String(error)); }
       }
-      return Response.json(await dashboardData(env, day));
+      const dashboard = await dashboardData(env, day);
+      dashboard.cleanup = cleanup;
+      return Response.json(dashboard);
     }
 
     if (url.pathname === '/api/performance' && req.method === 'GET') {
       await ensureTables(env);
       await settleAllPending(env);
-      return Response.json({ predictions: await getPerformance(env),
+      const cleanup = await cleanupPredictions(env);
+      return Response.json({ cleanup, predictions: await getPerformance(env),
         combinations: await getCombinationPerformance(env) });
     }
 
@@ -675,7 +731,8 @@ export default {
       await ensureTables(env);
       if (req.method === 'GET') {
         await settleAllPending(env);
-        return Response.json({
+        const cleanup = await cleanupPredictions(env);
+        return Response.json({ cleanup,
         combinations: await getCombinations(env),
         performance: await getCombinationPerformance(env)
       });
@@ -694,7 +751,7 @@ export default {
     if (url.pathname === '/api/settle' && req.method === 'POST') {
       if (!env.ADMIN_TOKEN || req.headers.get('authorization') !== `Bearer ${env.ADMIN_TOKEN}`)
         return new Response('Unauthorized', { status: 401 });
-      try { return Response.json(await settleAllPending(env)); }
+      try { const settlement = await settleAllPending(env); const cleanup = await cleanupPredictions(env); return Response.json({ ...settlement, cleanup }); }
       catch (error) {
         console.log('Error al liquidar resultados:', String(error));
         return Response.json({ ok: false, error: 'No se pudieron actualizar los resultados.' }, { status: 500 });
