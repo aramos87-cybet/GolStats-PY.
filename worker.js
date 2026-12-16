@@ -244,7 +244,8 @@ async function apiFixtures(env, day) {
   }
   try {
     const url = new URL(`${API_BASE}fixtures`);
-    url.searchParams.set('date', day);
+    url.searchParams.set('from', day);
+    url.searchParams.set('to', addDays(day, 6));
     url.searchParams.set('timezone', 'America/Asuncion');
     const response = await fetch(url, { headers: { 'x-apisports-key': env.API_SPORTS_KEY } });
     const data = await response.json();
@@ -268,7 +269,7 @@ async function apiFixtures(env, day) {
           source: 'API-SPORTS'
         };
       })
-      .filter(x => x.home && x.away && x.date === day && ['NS', 'TBD'].includes(x.status))
+      .filter(x => x.home && x.away && x.date >= day && x.date <= addDays(day, 6) && ['NS', 'TBD'].includes(x.status))
       .sort((a, b) => String(a.time).localeCompare(String(b.time)));
 
     await env.DB.prepare(`INSERT OR REPLACE INTO api_fixtures_cache(day,body,created_at) VALUES(?,?,?)`)
@@ -589,6 +590,8 @@ async function build(env) {
     fixtures, picks: picks.slice(0, 5),
     diagnostics: { fixturesCount: fixtures.length, qualifiedPicks: picks.length, minimumProbability: MIN_PROBABILITY, model: 'Poisson',
       historicalSource: 'CSV de resultados; calendario verificado por API-SPORTS',
+      calendarWindowDays: 7,
+      fallbackCalendarUsed: false,
       explanation: picks.length ? 'Estimaciones Poisson con al menos 4 partidos históricos por equipo y calendario oficial.' :
         'No hay selecciones que superen el filtro o faltan muestras históricas suficientes.' } };
   await env.DB.prepare(`INSERT OR REPLACE INTO reports(day,body,created_at) VALUES(?,?,?)`)
@@ -609,6 +612,7 @@ async function dashboardData(env, day) {
 
   const currentKeys = new Set((report.picks || []).map(p => key(p.league, p.date, p.home, p.away)));
   const fixtureKeys = new Set((report.fixtures || []).map(f => key(f.league, f.date, f.home, f.away)));
+  const verifiedPickKeys = currentKeys;
   const rows = await env.DB.prepare(`SELECT league,match_date,home,away,over25,category,status,goals_home,goals_away
     FROM predictions ORDER BY match_date DESC,id DESC LIMIT 500`).all();
   const all = rows.results || [];
@@ -623,11 +627,13 @@ async function dashboardData(env, day) {
     (currentKeys.has(key(p.league, p.match_date, p.home, p.away)) ||
      fixtureKeys.has(key(p.league, p.match_date, p.home, p.away)))).map(mapPrediction);
 
-  const upcoming = all.filter(p => p.match_date > day && p.status === 'pending')
+  const upcoming = all.filter(p => p.match_date >= day && p.status === 'pending' &&
+      verifiedPickKeys.has(key(p.league, p.match_date, p.home, p.away)))
     .sort((a, b) => a.match_date.localeCompare(b.match_date) || b.over25 - a.over25)
     .slice(0, 50).map(mapPrediction);
 
-  const overdue = all.filter(p => p.match_date < day && p.status === 'pending')
+  const overdue = all.filter(p => p.match_date < day && p.status === 'pending' &&
+      verifiedPickKeys.has(key(p.league, p.match_date, p.home, p.away)))
     .slice(0, 50).map(mapPrediction);
 
   const settled = all.filter(p => ['acertado', 'fallado'].includes(p.status))
@@ -666,7 +672,7 @@ export default {
       await ensureTables(env);
       return Response.json(await apiCatalogs(env));
     }
-    if (url.pathname === '/api/health') return Response.json({ ok: true, app: 'GolStats PY' });
+    if (url.pathname === '/api/health') return Response.json({ ok: true, app: 'GolStats PY', calendarPolicy: 'API-SPORTS oficial; sin calendario CSV', minimumProbability: MIN_PROBABILITY, timezone: 'America/Asuncion' });
     if (url.pathname === '/api/config') return Response.json({ vapidPublicKey: '' });
     if (url.pathname === '/api/subscribe' && req.method === 'POST')
       return new Response('Las notificaciones push todavía no están habilitadas.', { status: 503 });
