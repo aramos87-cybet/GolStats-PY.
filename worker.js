@@ -1,7 +1,6 @@
 const LEAGUES = [
   ['Premier League', 'ENG_1_premier-league', 39],
   ['La Liga', 'ESP_1_la-liga', 140],
-  ['Copa del Rey', 'ESP_1_la-liga', 143],
   ['Serie A', 'ITA_1_serie-a', 135],
   ['Bundesliga', 'GER_1_bundesliga', 78],
   ['Ligue 1', 'FRA_1_ligue-1', 61],
@@ -16,7 +15,10 @@ const LEAGUES = [
 const BASE = 'https://raw.githubusercontent.com/oladeeayo/open-matchday/master/data/';
 const API_BASE = 'https://v3.football.api-sports.io/';
 const REPORT_MAX_AGE_MS = 6 * 60 * 60 * 1000;
-const EMPTY_CACHE_MAX_AGE_MS = 15 * 60 * 1000;
+const EMPTY_CACHE_MAX_AGE_MS = 10 * 60 * 1000;
+const API_MIN_INTERVAL_MS = 10000; // separa solicitudes para reducir errores por límite de API
+const MIN_PROBABILITY = 60;
+const HISTORY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 function parseCSV(s) {
   const rows = [];
@@ -63,26 +65,28 @@ function validScore(x) {
 
 function predict(home, away, results) {
   const hk = normalizeTeamName(home), ak = normalizeTeamName(away);
-  const teamMatches = (teamKey) => results.filter(x =>
-    (normalizeTeamName(x.home) === teamKey || normalizeTeamName(x.away) === teamKey) && validScore(x)
-  ).sort((a, b) => String(a.date || '').localeCompare(String(b.date || ''))).slice(-8);
-  const h = teamMatches(hk), a = teamMatches(ak);
+  const homeMatches = results.filter(x => normalizeTeamName(x.home) === hk && validScore(x));
+  const awayMatches = results.filter(x => normalizeTeamName(x.away) === ak && validScore(x));
+  const byDate = (a, b) => String(a.date || '').localeCompare(String(b.date || ''));
+  const h = [...homeMatches].sort(byDate).slice(-8);
+  const a = [...awayMatches].sort(byDate).slice(-8);
   if (h.length < 4 || a.length < 4) return null;
-  const goalsFor = (x, teamKey) => normalizeTeamName(x.home) === teamKey ? Number(x.ft_home) : Number(x.ft_away);
-  const goalsAgainst = (x, teamKey) => normalizeTeamName(x.home) === teamKey ? Number(x.ft_away) : Number(x.ft_home);
-  const lh = Math.max(0.2, Math.min(4,
-    (avg(h.map(x => goalsFor(x, hk))) + avg(a.map(x => goalsAgainst(x, ak)))) / 2));
-  const la = Math.max(0.2, Math.min(4,
-    (avg(a.map(x => goalsFor(x, ak))) + avg(h.map(x => goalsAgainst(x, hk)))) / 2));
+
+  const lh = Math.max(0.25, Math.min(3.5,
+    (avg(h.map(x => Number(x.ft_home))) + avg(a.map(x => Number(x.ft_home)))) / 2));
+  const la = Math.max(0.25, Math.min(3.5,
+    (avg(a.map(x => Number(x.ft_away))) + avg(h.map(x => Number(x.ft_away)))) / 2));
+
   let under = 0;
-  for (let i = 0; i <= 10; i++) for (let j = 0; j <= 10; j++)
+  for (let i = 0; i <= 8; i++) for (let j = 0; j <= 8; j++)
     if (i + j <= 2) under += poisson(i, lh) * poisson(j, la);
+
   return {
-    over25: Math.max(1, Math.min(99, Math.round((1 - under) * 100))),
+    over25: Math.round((1 - under) * 100),
     lambdaHome: +lh.toFixed(2), lambdaAway: +la.toFixed(2),
     samplesHome: h.length, samplesAway: a.length,
     model: 'Poisson',
-    note: 'Estimación orientativa con hasta 8 partidos recientes de cada equipo; no garantiza resultados.'
+    note: 'Estimación estadística basada en goles históricos; no garantiza resultados.'
   };
 }
 
@@ -140,6 +144,29 @@ async function ensureTables(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS api_results_cache (
     day TEXT PRIMARY KEY, body TEXT NOT NULL, created_at TEXT NOT NULL
   )`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS api_request_gate (
+    id INTEGER PRIMARY KEY CHECK(id=1), next_allowed_at INTEGER NOT NULL
+  )`).run();
+  await env.DB.prepare(`INSERT OR IGNORE INTO api_request_gate(id,next_allowed_at) VALUES(1,0)`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS api_status_cache (
+    id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL, created_at TEXT NOT NULL
+  )`).run();
+}
+
+// Reserva global y atómica: todas las rutas comparten el mismo intervalo.
+async function acquireApiSlot(env) {
+  const now = Date.now();
+  const result = await env.DB.prepare(`UPDATE api_request_gate SET next_allowed_at=? WHERE id=1 AND next_allowed_at<=?`)
+    .bind(now + API_MIN_INTERVAL_MS, now).run();
+  return (result.meta?.changes || 0) > 0;
+}
+
+async function cachedJson(env, table, keyColumn, keyValue) {
+  try {
+    const row = await env.DB.prepare(`SELECT body,created_at FROM ${table} WHERE ${keyColumn}=?`).bind(keyValue).first();
+    if (!row) return null;
+    return { body: JSON.parse(row.body), createdAt: row.created_at };
+  } catch { return null; }
 }
 
 // Catálogos oficiales: cada uno se consulta como máximo una vez al día.
@@ -160,6 +187,10 @@ async function apiCatalog(env, catalog) {
     }
   }
 
+  if (!(await acquireApiSlot(env))) {
+    const old = await cachedJson(env, 'api_catalog_cache', 'catalog', catalog);
+    return old ? { ok: true, cached: true, items: old.body, updatedAt: old.createdAt } : { ok: false, waiting: true, error: 'API-SPORTS en pausa para respetar el límite de solicitudes', items: [] };
+  }
   try {
     const response = await fetch(`${API_BASE}odds/${catalog}`, {
       headers: { 'x-apisports-key': env.API_SPORTS_KEY }
@@ -207,18 +238,18 @@ async function apiFixtures(env, day) {
     } catch { /* caché inválida: consultar API */ }
   }
 
+  if (!(await acquireApiSlot(env))) {
+    try { if (cached) return { ok: true, cached: true, fixtures: JSON.parse(cached.body) }; } catch {}
+    return { ok: false, waiting: true, error: 'API-SPORTS en pausa; no se generarán predicciones nuevas', fixtures: [] };
+  }
   try {
     const url = new URL(`${API_BASE}fixtures`);
     url.searchParams.set('date', day);
     url.searchParams.set('timezone', 'America/Asuncion');
     const response = await fetch(url, { headers: { 'x-apisports-key': env.API_SPORTS_KEY } });
     const data = await response.json();
-    if (!response.ok || (data.errors && Object.keys(data.errors).length)) {
-      const now = new Date().toISOString();
-      await env.DB.prepare(`INSERT OR REPLACE INTO api_fixtures_cache(day,body,created_at) VALUES(?,?,?)`)
-        .bind(day, JSON.stringify([]), now).run();
+    if (!response.ok || (data.errors && Object.keys(data.errors).length))
       return { ok: false, error: data.errors || `HTTP ${response.status}`, fixtures: [] };
-    }
     if (!Array.isArray(data.response))
       return { ok: false, error: 'Respuesta inesperada de API-SPORTS', fixtures: [] };
 
@@ -252,7 +283,7 @@ async function apiFixtures(env, day) {
 
 // Resultados oficiales de API-SPORTS. Caché breve para evitar consumir cuota en cada visita.
 const FINAL_STATUSES = new Set(['FT', 'AET', 'PEN']);
-const RESULT_CACHE_MS = 15 * 60 * 1000;
+const RESULT_CACHE_MS = 10 * 60 * 1000;
 
 async function apiFinalResults(env, day) {
   if (!env.API_SPORTS_KEY) return { ok: false, fixtures: [] };
@@ -266,6 +297,7 @@ async function apiFinalResults(env, day) {
       catch { /* caché dañada: consultar API */ }
     }
   }
+  if (!(await acquireApiSlot(env))) { try { if (cached) return { ok: true, cached: true, fixtures: JSON.parse(cached.body) }; } catch {} return { ok: false, waiting: true, fixtures: [] }; }
   try {
     const url = new URL(`${API_BASE}fixtures`);
     url.searchParams.set('date', day);
@@ -274,9 +306,6 @@ async function apiFinalResults(env, day) {
     const data = await response.json();
     if (!response.ok || (data.errors && Object.keys(data.errors).length)) {
       console.log('API-SPORTS resultados:', JSON.stringify(data.errors || response.status));
-      const now = new Date().toISOString();
-      await env.DB.prepare(`INSERT OR REPLACE INTO api_results_cache(day,body,created_at) VALUES(?,?,?)`)
-        .bind(day, JSON.stringify([]), now).run();
       return { ok: false, fixtures: [] };
     }
     const leagueMap = new Map(LEAGUES.map(([name, , id]) => [Number(id), name]));
@@ -330,8 +359,7 @@ async function settleAllPending(env) {
 
   const resultsByDay = new Map();
   // Limitar consultas por ejecución: se priorizan las fechas más recientes.
-  const today = pyDay();
-  const dates = [...new Set([...targets.values()].map(x => x.date).filter(d => d <= today))].sort().reverse().slice(0, 2);
+  const dates = [...new Set([...targets.values()].map(x => x.date).filter(d => d <= pyDay()))].sort().reverse().slice(0, 2);
   for (const date of dates) {
     const result = await apiFinalResults(env, date);
     if (result.ok) resultsByDay.set(date, result.fixtures);
@@ -448,8 +476,8 @@ async function createCombination(env, body) {
     const leg = normalizeLeg(raw);
     if (!leg.league || !leg.date || !leg.home || !leg.away)
       throw new Error('Faltan datos de uno de los partidos.');
-    if (!Number.isFinite(leg.over25) || leg.over25 < 1 || leg.over25 > 100)
-      throw new Error('La probabilidad de un partido no es válida.');
+    if (!Number.isFinite(leg.over25) || leg.over25 < MIN_PROBABILITY || leg.over25 > 100)
+      throw new Error('Solo se aceptan partidos con probabilidad mínima del 60%.');
     return { ...leg, status: 'pending', goalsHome: null, goalsAway: null };
   });
   if (new Set(legs.map(x => key(x.league, x.date, x.home, x.away))).size !== legs.length)
@@ -517,72 +545,58 @@ async function getCombinationPerformance(env) {
 
 async function build(env) {
   await ensureTables(env);
-  await settleAllPending(env);
-  const day = pyDay(), lastDay = addDays(day, 6);
-  const api = await apiFixtures(env, day);
-  const catalogs = { ok: false, bookmakers: { items: [] }, markets: { items: [] } };
-  let fixtures = api.ok ? api.fixtures : [];
-  const picks = [];
-  let source = api.ok ? 'API-SPORTS' : 'CSV de respaldo';
-  const useCsvBackup = !api.ok || fixtures.length === 0;
+  const day = pyDay();
 
+  // Primero consultar el calendario oficial. Nunca usar fixtures CSV para crear picks.
+  const api = await apiFixtures(env, day);
+  if (!api.ok) {
+    const old = await env.DB.prepare(`SELECT body,created_at FROM reports WHERE day=?`).bind(day).first();
+    if (old) {
+      try {
+        const report = JSON.parse(old.body);
+        return { ...report, stale: true, refreshError: api.error || 'API-SPORTS temporalmente no disponible', source: report.source || 'Último informe guardado' };
+      } catch {}
+    }
+    const empty = { day, generatedAt: null, source: 'Sin datos oficiales', fixtures: [], picks: [],
+      stale: false, refreshError: api.error || 'API-SPORTS no disponible',
+      diagnostics: { fixturesCount: 0, qualifiedPicks: 0, minimumProbability: MIN_PROBABILITY, model: 'Poisson',
+        explanation: 'No se generaron predicciones porque no se pudo verificar el calendario oficial.' } };
+    return empty;
+  }
+
+  const fixtures = api.fixtures || [];
+  const picks = [];
   for (const [league, folder] of LEAGUES) {
+    if (league === 'Copa del Rey') continue; // no existe histórico independiente configurado
+    const leagueFixtures = fixtures.filter(x => x.league === league);
+    if (!leagueFixtures.length) continue;
     try {
+      // El CSV se usa únicamente como histórico estadístico; nunca como calendario.
       const results = await csv(folder, 'results');
-      let leagueFixtures = api.ok ? fixtures.filter(x => x.league === league) : [];
-      if (useCsvBackup) {
-        const future = await csv(folder, 'fixtures');
-        leagueFixtures = future.filter(x => x.date >= day && x.date <= lastDay)
-          .map(x => ({ league, ...x, source: 'CSV de respaldo' }));
-        for (const item of leagueFixtures) {
-          if (!fixtures.some(f => key(f.league, f.date, f.home, f.away) === key(item.league, item.date, item.home, item.away))) fixtures.push(item);
-        }
-      }
       for (const fixture of leagueFixtures) {
         const model = predict(fixture.home, fixture.away, results);
-        if (model && model.over25 >= 50) {
+        if (model && model.over25 >= MIN_PROBABILITY) {
           const p = { league, ...fixture, ...model, fairOdds: (100 / model.over25).toFixed(2) };
           picks.push(p);
           await savePrediction(env, p, day);
         }
       }
-    } catch (error) {
-      console.log('Liga omitida:', folder, String(error));
-    }
+    } catch (error) { console.log('Histórico omitido:', league, String(error)); }
   }
 
-  const uniquePicks = new Map();
-  for (const pick of picks) {
-    const k = key(pick.league, pick.date, pick.home, pick.away);
-    if (!uniquePicks.has(k) || pick.over25 > uniquePicks.get(k).over25) uniquePicks.set(k, pick);
-  }
-  picks.length = 0; picks.push(...uniquePicks.values());
   picks.sort((a, b) => b.over25 - a.over25);
-  if (useCsvBackup && fixtures.length) source = 'CSV de respaldo (API-SPORTS sin partidos disponibles)';
-  const report = {
-    day, generatedAt: new Date().toISOString(), source, fixtures,
-    catalogs: { ok: catalogs.ok, bookmakersCount: catalogs.bookmakers.items.length,
-      marketsCount: catalogs.markets.items.length, updatedAt: catalogs.bookmakers.updatedAt || catalogs.markets.updatedAt || null },
-    picks: picks.slice(0, 5),
-    diagnostics: {
-      fixturesCount: fixtures.length, qualifiedPicks: picks.length,
-      apiFixturesCount: api.fixtures?.length ?? 0, apiOk: api.ok, apiError: api.error || null,
-      usedCsvBackup: useCsvBackup, minimumProbability: 50, model: 'Poisson',
-      explanation: picks.length
-        ? 'Estimaciones Poisson con al menos 4 partidos recientes por equipo. Verificar calendario y alineaciones antes de considerar una selección.'
-        : 'No se generaron selecciones: faltan muestras históricas suficientes o ningún partido alcanzó el 50%.',
-      apiUsagePolicy: 'Los catálogos se consultan solo desde /api/catalogs; los resultados se liquidan para un máximo de 2 fechas vencidas por ejecución y se guardan en caché.'
-    }
-  };
+  const report = { day, generatedAt: new Date().toISOString(), source: api.cached ? 'API-SPORTS (caché)' : 'API-SPORTS',
+    fixtures, picks: picks.slice(0, 5),
+    diagnostics: { fixturesCount: fixtures.length, qualifiedPicks: picks.length, minimumProbability: MIN_PROBABILITY, model: 'Poisson',
+      historicalSource: 'CSV de resultados; calendario verificado por API-SPORTS',
+      explanation: picks.length ? 'Estimaciones Poisson con al menos 4 partidos históricos por equipo y calendario oficial.' :
+        'No hay selecciones que superen el filtro o faltan muestras históricas suficientes.' } };
   await env.DB.prepare(`INSERT OR REPLACE INTO reports(day,body,created_at) VALUES(?,?,?)`)
     .bind(day, JSON.stringify(report), report.generatedAt).run();
-
-  const message = picks.length
-    ? `Oportunidades virtuales: ${picks.slice(0, 3).map(p => `${p.home} vs ${p.away} (${p.over25}% Más de 2.5)`).join('; ')}`
-    : 'Hoy no hay recomendación que alcance el filtro del 50%.';
+  const message = picks.length ? `Oportunidades virtuales: ${picks.slice(0, 3).map(p => `${p.home} vs ${p.away} (${p.over25}% Más de 2.5)`).join('; ')}`
+    : 'Hoy no hay recomendación que alcance el filtro del 60%.';
   await env.DB.prepare(`DELETE FROM alerts WHERE day=?`).bind(day).run();
-  await env.DB.prepare(`INSERT INTO alerts(day,message,created_at) VALUES(?,?,?)`)
-    .bind(day, message, new Date().toISOString()).run();
+  await env.DB.prepare(`INSERT INTO alerts(day,message,created_at) VALUES(?,?,?)`).bind(day, message, new Date().toISOString()).run();
   return report;
 }
 
@@ -590,23 +604,14 @@ async function dashboardData(env, day) {
   const reportRow = await env.DB.prepare(`SELECT body FROM reports WHERE day=?`).bind(day).first();
   let report = reportRow ? JSON.parse(reportRow.body) : {
     day, fixtures: [], picks: [], generatedAt: null, source: null,
-    diagnostics: { fixturesCount: 0, qualifiedPicks: 0, minimumProbability: 50, model: 'Poisson' }
+    diagnostics: { fixturesCount: 0, qualifiedPicks: 0, minimumProbability: 60, model: 'Poisson' }
   };
 
   const currentKeys = new Set((report.picks || []).map(p => key(p.league, p.date, p.home, p.away)));
   const fixtureKeys = new Set((report.fixtures || []).map(f => key(f.league, f.date, f.home, f.away)));
   const rows = await env.DB.prepare(`SELECT league,match_date,home,away,over25,category,status,goals_home,goals_away
     FROM predictions ORDER BY match_date DESC,id DESC LIMIT 500`).all();
-  const rawRows = rows.results || [];
-  const uniqueRows = new Map();
-  for (const row of rawRows) {
-    const k = key(row.league, row.match_date, row.home, row.away);
-    const previous = uniqueRows.get(k);
-    const settled = ['acertado', 'fallado'].includes(String(row.status).toLowerCase());
-    const previousSettled = previous && ['acertado', 'fallado'].includes(String(previous.status).toLowerCase());
-    if (!previous || (settled && !previousSettled)) uniqueRows.set(k, row);
-  }
-  const all = [...uniqueRows.values()];
+  const all = rows.results || [];
   const mapPrediction = p => ({
     league: p.league, match_date: p.match_date, home: p.home, away: p.away,
     over25: p.over25, category: p.category, status: p.status,
@@ -646,21 +651,11 @@ async function dashboardData(env, day) {
 }
 
 async function sportsStatus(env) {
-  if (!env.API_SPORTS_KEY)
-    return Response.json({ ok: false, message: 'Falta configurar API_SPORTS_KEY' }, { status: 500 });
-  try {
-    const response = await fetch(`${API_BASE}status`, {
-      headers: { 'x-apisports-key': env.API_SPORTS_KEY }
-    });
-    const data = await response.json();
-    return Response.json({
-      ok: response.ok, httpStatus: response.status,
-      apiStatus: data.response?.account?.status ?? null,
-      requests: data.response?.requests ?? null, errors: data.errors ?? null
-    });
-  } catch {
-    return Response.json({ ok: false, message: 'No se pudo conectar con API-SPORTS' }, { status: 502 });
-  }
+  if (!env.API_SPORTS_KEY) return Response.json({ ok: false, message: 'Falta configurar API_SPORTS_KEY' }, { status: 500 });
+  const saved = await env.DB.prepare(`SELECT body,created_at FROM api_status_cache WHERE id=1`).first().catch(() => null);
+  if (!saved) return Response.json({ ok: null, cached: false, message: 'Estado todavía no consultado. Se evita una llamada automática para proteger el límite de API-SPORTS.' });
+  try { return Response.json({ ...JSON.parse(saved.body), cached: true, updatedAt: saved.created_at }); }
+  catch { return Response.json({ ok: null, cached: false, message: 'Estado guardado no válido.' }); }
 }
 
 export default {
@@ -694,7 +689,6 @@ export default {
 
     if (url.pathname === '/api/performance' && req.method === 'GET') {
       await ensureTables(env);
-      await settleAllPending(env);
       return Response.json({ predictions: await getPerformance(env),
         combinations: await getCombinationPerformance(env) });
     }
@@ -702,7 +696,6 @@ export default {
     if (url.pathname === '/api/combinations') {
       await ensureTables(env);
       if (req.method === 'GET') {
-        await settleAllPending(env);
         return Response.json({
         combinations: await getCombinations(env),
         performance: await getCombinationPerformance(env)
