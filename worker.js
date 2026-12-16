@@ -1,6 +1,7 @@
 const LEAGUES = [
   ['Premier League', 'ENG_1_premier-league', 39],
   ['La Liga', 'ESP_1_la-liga', 140],
+  ['Copa del Rey', '', 143],
   ['Serie A', 'ITA_1_serie-a', 135],
   ['Bundesliga', 'GER_1_bundesliga', 78],
   ['Ligue 1', 'FRA_1_ligue-1', 61],
