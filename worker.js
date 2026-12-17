@@ -1,4 +1,6 @@
 const LEAGUES = [
+  // Europa: histórico CSV configurado donde existe; las demás ligas muestran
+  // calendario oficial, pero no generan picks hasta disponer de histórico fiable.
   ['Premier League', 'ENG_1_premier-league', 39],
   ['La Liga', 'ESP_1_la-liga', 140],
   ['Serie A', 'ITA_1_serie-a', 135],
@@ -7,9 +9,31 @@ const LEAGUES = [
   ['Eredivisie', 'NED_1_eredivisie', 88],
   ['Primeira Liga', 'POR_1_primeira-liga', 94],
   ['Champions League', 'UEFA_1_champions-league', 2],
+  ['Europa League', null, 3],
+  ['Conference League', null, 848],
+  ['Copa del Rey', null, 143],
   ['Brasileirao', 'BRA_1_serie-a', 71],
+  ['Copa do Brasil', null, 73],
+  ['Argentina', 'ARG_1_primera-division', 128],
+  ['Chile', null, 265],
+  ['Uruguay', null, 268],
+  ['Colombia', null, 239],
+  ['Copa Libertadores', null, 13],
+  ['Copa Sudamericana', null, 11],
   ['MLS', 'USA_1_mls', 253],
-  ['Argentina', 'ARG_1_primera-division', 128]
+  ['Liga MX', null, 262],
+  ['Saudi Pro League', null, 307],
+  ['J1 League', null, 98],
+  ['K League 1', null, 292],
+  ['Turkish Super Lig', null, 203],
+  ['Belgian Pro League', null, 144],
+  ['Scottish Premiership', null, 179],
+  ['Swiss Super League', null, 207],
+  ['Austrian Bundesliga', null, 218],
+  ['Greek Super League', null, 197],
+  ['Danish Superliga', null, 119],
+  ['Norwegian Eliteserien', null, 103],
+  ['Swedish Allsvenskan', null, 113]
 ];
 
 const BASE = 'https://raw.githubusercontent.com/oladeeayo/open-matchday/master/data/';
@@ -244,8 +268,7 @@ async function apiFixtures(env, day) {
   }
   try {
     const url = new URL(`${API_BASE}fixtures`);
-    url.searchParams.set('from', day);
-    url.searchParams.set('to', addDays(day, 6));
+    url.searchParams.set('date', day);
     url.searchParams.set('timezone', 'America/Asuncion');
     const response = await fetch(url, { headers: { 'x-apisports-key': env.API_SPORTS_KEY } });
     const data = await response.json();
@@ -269,7 +292,7 @@ async function apiFixtures(env, day) {
           source: 'API-SPORTS'
         };
       })
-      .filter(x => x.home && x.away && x.date >= day && x.date <= addDays(day, 6) && ['NS', 'TBD'].includes(x.status))
+      .filter(x => x.home && x.away && x.date === day && ['NS', 'TBD'].includes(x.status))
       .sort((a, b) => String(a.time).localeCompare(String(b.time)));
 
     await env.DB.prepare(`INSERT OR REPLACE INTO api_fixtures_cache(day,body,created_at) VALUES(?,?,?)`)
@@ -568,7 +591,7 @@ async function build(env) {
   const fixtures = api.fixtures || [];
   const picks = [];
   for (const [league, folder] of LEAGUES) {
-    if (league === 'Copa del Rey') continue; // no existe histórico independiente configurado
+    if (!folder) continue; // solo calendario: no generar picks sin histórico verificado
     const leagueFixtures = fixtures.filter(x => x.league === league);
     if (!leagueFixtures.length) continue;
     try {
@@ -590,8 +613,6 @@ async function build(env) {
     fixtures, picks: picks.slice(0, 5),
     diagnostics: { fixturesCount: fixtures.length, qualifiedPicks: picks.length, minimumProbability: MIN_PROBABILITY, model: 'Poisson',
       historicalSource: 'CSV de resultados; calendario verificado por API-SPORTS',
-      calendarWindowDays: 7,
-      fallbackCalendarUsed: false,
       explanation: picks.length ? 'Estimaciones Poisson con al menos 4 partidos históricos por equipo y calendario oficial.' :
         'No hay selecciones que superen el filtro o faltan muestras históricas suficientes.' } };
   await env.DB.prepare(`INSERT OR REPLACE INTO reports(day,body,created_at) VALUES(?,?,?)`)
@@ -612,7 +633,6 @@ async function dashboardData(env, day) {
 
   const currentKeys = new Set((report.picks || []).map(p => key(p.league, p.date, p.home, p.away)));
   const fixtureKeys = new Set((report.fixtures || []).map(f => key(f.league, f.date, f.home, f.away)));
-  const verifiedPickKeys = currentKeys;
   const rows = await env.DB.prepare(`SELECT league,match_date,home,away,over25,category,status,goals_home,goals_away
     FROM predictions ORDER BY match_date DESC,id DESC LIMIT 500`).all();
   const all = rows.results || [];
@@ -627,13 +647,11 @@ async function dashboardData(env, day) {
     (currentKeys.has(key(p.league, p.match_date, p.home, p.away)) ||
      fixtureKeys.has(key(p.league, p.match_date, p.home, p.away)))).map(mapPrediction);
 
-  const upcoming = all.filter(p => p.match_date >= day && p.status === 'pending' &&
-      verifiedPickKeys.has(key(p.league, p.match_date, p.home, p.away)))
+  const upcoming = all.filter(p => p.match_date > day && p.status === 'pending')
     .sort((a, b) => a.match_date.localeCompare(b.match_date) || b.over25 - a.over25)
     .slice(0, 50).map(mapPrediction);
 
-  const overdue = all.filter(p => p.match_date < day && p.status === 'pending' &&
-      verifiedPickKeys.has(key(p.league, p.match_date, p.home, p.away)))
+  const overdue = all.filter(p => p.match_date < day && p.status === 'pending')
     .slice(0, 50).map(mapPrediction);
 
   const settled = all.filter(p => ['acertado', 'fallado'].includes(p.status))
@@ -672,7 +690,7 @@ export default {
       await ensureTables(env);
       return Response.json(await apiCatalogs(env));
     }
-    if (url.pathname === '/api/health') return Response.json({ ok: true, app: 'GolStats PY', calendarPolicy: 'API-SPORTS oficial; sin calendario CSV', minimumProbability: MIN_PROBABILITY, timezone: 'America/Asuncion' });
+    if (url.pathname === '/api/health') return Response.json({ ok: true, app: 'GolStats PY' });
     if (url.pathname === '/api/config') return Response.json({ vapidPublicKey: '' });
     if (url.pathname === '/api/subscribe' && req.method === 'POST')
       return new Response('Las notificaciones push todavía no están habilitadas.', { status: 503 });
