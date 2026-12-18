@@ -14,8 +14,9 @@ const LEAGUES = [
 
 const BASE = 'https://raw.githubusercontent.com/oladeeayo/open-matchday/master/data/';
 const API_BASE = 'https://v3.football.api-sports.io/';
-const REPORT_MAX_AGE_MS = 30 * 60 * 1000; // renovar el informe cada 30 minutos
-const EMPTY_CACHE_MAX_AGE_MS = 10 * 60 * 1000;
+const REPORT_MAX_AGE_MS = 30 * 60 * 1000;
+const EMPTY_CACHE_MAX_AGE_MS = 30 * 60 * 1000;
+const FIXTURES_CACHE_MAX_AGE_MS = 30 * 60 * 1000;
 const API_MIN_INTERVAL_MS = 10000; // separa solicitudes para reducir errores por límite de API
 const MIN_PROBABILITY = 50;
 const HISTORY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -221,19 +222,19 @@ async function apiCatalogs(env) {
     note: 'Los identificadores se utilizan como filtros en /odds para consultar cuotas pre-partido.' };
 }
 
-async function apiFixtures(env, day, force = false) {
+async function apiFixtures(env, day, { force = false } = {}) {
   if (!env.API_SPORTS_KEY) return { ok: false, error: 'Falta configurar API_SPORTS_KEY', fixtures: [] };
 
   const cached = await env.DB.prepare(
     `SELECT body, created_at FROM api_fixtures_cache WHERE day = ?`
   ).bind(day).first();
 
-  if (cached && !force) {
+  if (cached) {
     try {
       const saved = JSON.parse(cached.body);
       const age = Date.now() - Date.parse(cached.created_at);
-      if (Array.isArray(saved) && (saved.length > 0 ||
-          (Number.isFinite(age) && age < EMPTY_CACHE_MAX_AGE_MS)))
+      if (Array.isArray(saved) && !force && Number.isFinite(age) &&
+          age < (saved.length > 0 ? FIXTURES_CACHE_MAX_AGE_MS : EMPTY_CACHE_MAX_AGE_MS))
         return { ok: true, cached: true, fixtures: saved };
     } catch { /* caché inválida: consultar API */ }
   }
@@ -543,12 +544,12 @@ async function getCombinationPerformance(env) {
   return s;
 }
 
-async function build(env, force = false) {
+async function build(env, { force = false } = {}) {
   await ensureTables(env);
   const day = pyDay();
 
   // Primero consultar el calendario oficial. Nunca usar fixtures CSV para crear picks.
-  const api = await apiFixtures(env, day, force);
+  const api = await apiFixtures(env, day, { force });
   if (!api.ok) {
     const old = await env.DB.prepare(`SELECT body,created_at FROM reports WHERE day=?`).bind(day).first();
     if (old) {
@@ -675,17 +676,15 @@ export default {
       await ensureTables(env);
       const day = pyDay();
       const existing = await env.DB.prepare(`SELECT created_at FROM reports WHERE day=?`).bind(day).first();
-      const force = url.searchParams.get('refresh') === '1';
-      let refresh = force || !existing;
-      if (existing && !force) {
+      const forceRefresh = url.searchParams.get('refresh') === '1';
+      let refresh = forceRefresh || !existing;
+      if (existing && !forceRefresh) {
         const timestamp = Date.parse(existing.created_at);
         refresh = !Number.isFinite(timestamp) || Date.now() - timestamp > REPORT_MAX_AGE_MS;
       }
       if (refresh) {
-        try {
-          const result = await build(env, force);
-          if (!result || result.stale) console.log('Informe conservado: no se pudo obtener información nueva.');
-        } catch (error) { console.log('Error al actualizar informe:', String(error)); }
+        try { await build(env, { force: forceRefresh }); }
+        catch (error) { console.log('Error al actualizar informe:', String(error)); }
       }
       return Response.json(await dashboardData(env, day));
     }
