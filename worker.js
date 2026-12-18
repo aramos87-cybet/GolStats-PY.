@@ -14,9 +14,8 @@ const LEAGUES = [
 
 const BASE = 'https://raw.githubusercontent.com/oladeeayo/open-matchday/master/data/';
 const API_BASE = 'https://v3.football.api-sports.io/';
-const REPORT_MAX_AGE_MS = 5 * 60 * 1000;
-const EMPTY_CACHE_MAX_AGE_MS = 2 * 60 * 1000;
-const FIXTURE_CACHE_MAX_AGE_MS = 5 * 60 * 1000;
+const REPORT_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+const EMPTY_CACHE_MAX_AGE_MS = 10 * 60 * 1000;
 const API_MIN_INTERVAL_MS = 10000; // separa solicitudes para reducir errores por límite de API
 const MIN_PROBABILITY = 50;
 const HISTORY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -233,14 +232,15 @@ async function apiFixtures(env, day) {
     try {
       const saved = JSON.parse(cached.body);
       const age = Date.now() - Date.parse(cached.created_at);
-      if (Array.isArray(saved) && Number.isFinite(age) && age >= 0 &&
-          age < (saved.length ? FIXTURE_CACHE_MAX_AGE_MS : EMPTY_CACHE_MAX_AGE_MS))
+      if (Array.isArray(saved) && (saved.length > 0 ||
+          (Number.isFinite(age) && age < EMPTY_CACHE_MAX_AGE_MS)))
         return { ok: true, cached: true, fixtures: saved };
     } catch { /* caché inválida: consultar API */ }
   }
 
   if (!(await acquireApiSlot(env))) {
-    return { ok: false, waiting: true, error: 'API-SPORTS en pausa; no se mostrarán partidos antiguos', fixtures: [] };
+    try { if (cached) return { ok: true, cached: true, fixtures: JSON.parse(cached.body) }; } catch {}
+    return { ok: false, waiting: true, error: 'API-SPORTS en pausa; no se generarán predicciones nuevas', fixtures: [] };
   }
   try {
     const url = new URL(`${API_BASE}fixtures`);
@@ -268,8 +268,7 @@ async function apiFixtures(env, day) {
           source: 'API-SPORTS'
         };
       })
-      .filter(x => x.home && x.away && x.date === day && ['NS', 'TBD'].includes(x.status) &&
-        Number.isFinite(Date.parse(x.time)) && Date.parse(x.time) > Date.now())
+      .filter(x => x.home && x.away && x.date === day && ['NS', 'TBD'].includes(x.status))
       .sort((a, b) => String(a.time).localeCompare(String(b.time)));
 
     await env.DB.prepare(`INSERT OR REPLACE INTO api_fixtures_cache(day,body,created_at) VALUES(?,?,?)`)
@@ -544,13 +543,20 @@ async function getCombinationPerformance(env) {
   return s;
 }
 
-async function build(env) {
+async function build(env, targetDay = pyDay()) {
   await ensureTables(env);
-  const day = pyDay();
+  const day = targetDay;
 
   // Primero consultar el calendario oficial. Nunca usar fixtures CSV para crear picks.
   const api = await apiFixtures(env, day);
   if (!api.ok) {
+    const old = await env.DB.prepare(`SELECT body,created_at FROM reports WHERE day=?`).bind(day).first();
+    if (old) {
+      try {
+        const report = JSON.parse(old.body);
+        return { ...report, stale: true, refreshError: api.error || 'API-SPORTS temporalmente no disponible', source: report.source || 'Último informe guardado' };
+      } catch {}
+    }
     const empty = { day, generatedAt: null, source: 'Sin datos oficiales', fixtures: [], picks: [],
       stale: false, refreshError: api.error || 'API-SPORTS no disponible',
       diagnostics: { fixturesCount: 0, qualifiedPicks: 0, minimumProbability: MIN_PROBABILITY, model: 'Poisson',
@@ -630,9 +636,18 @@ async function dashboardData(env, day) {
   const history = await env.DB.prepare(`SELECT a.day,a.message FROM alerts a
     WHERE a.id=(SELECT MAX(b.id) FROM alerts b WHERE b.day=a.day)
     ORDER BY a.day DESC LIMIT 7`).all();
+  const tomorrow = addDays(day, 1);
+  const tomorrowRow = await env.DB.prepare(`SELECT body FROM reports WHERE day=?`).bind(tomorrow).first();
+  let tomorrowReport = { day: tomorrow, fixtures: [], picks: [], generatedAt: null, source: null };
+  if (tomorrowRow) { try { tomorrowReport = JSON.parse(tomorrowRow.body); } catch {} }
 
   return {
     ...report,
+    tomorrow: tomorrow,
+    tomorrowFixtures: tomorrowReport.fixtures || [],
+    tomorrowPicks: tomorrowReport.picks || [],
+    tomorrowGeneratedAt: tomorrowReport.generatedAt || null,
+    tomorrowSource: tomorrowReport.source || null,
     history: history.results || [],
     currentPredictions: current,
     upcomingPredictions: upcoming,
@@ -668,18 +683,20 @@ export default {
     if (url.pathname === '/api/today' && req.method === 'GET') {
       await ensureTables(env);
       const day = pyDay();
-      const existing = await env.DB.prepare(`SELECT created_at FROM reports WHERE day=?`).bind(day).first();
-      let refresh = !existing;
-      if (existing) {
-        const timestamp = Date.parse(existing.created_at);
-        refresh = !Number.isFinite(timestamp) || Date.now() - timestamp > REPORT_MAX_AGE_MS;
+      // Actualizar hoy y mañana por separado. Cada fecha conserva su informe e historial.
+      for (const targetDay of [day, addDays(day, 1)]) {
+        const existing = await env.DB.prepare(`SELECT created_at FROM reports WHERE day=?`).bind(targetDay).first();
+        let refresh = !existing;
+        if (existing) {
+          const timestamp = Date.parse(existing.created_at);
+          refresh = !Number.isFinite(timestamp) || Date.now() - timestamp > REPORT_MAX_AGE_MS;
+        }
+        if (refresh) {
+          try { await build(env, targetDay); }
+          catch (error) { console.log(`Error al actualizar informe ${targetDay}:`, String(error)); }
+        }
       }
-      if (refresh) {
-        try { await build(env); }
-        catch (error) { console.log('Error al actualizar informe:', String(error)); }
-      }
-      const data = await dashboardData(env, day);
-      return Response.json(data, { headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } });
+      return Response.json(await dashboardData(env, day));
     }
 
     if (url.pathname === '/api/performance' && req.method === 'GET') {
