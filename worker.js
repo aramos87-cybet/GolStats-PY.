@@ -1,6 +1,4 @@
 const LEAGUES = [
-  // Europa: histórico CSV configurado donde existe; las demás ligas muestran
-  // calendario oficial, pero no generan picks hasta disponer de histórico fiable.
   ['Premier League', 'ENG_1_premier-league', 39],
   ['La Liga', 'ESP_1_la-liga', 140],
   ['Serie A', 'ITA_1_serie-a', 135],
@@ -9,31 +7,9 @@ const LEAGUES = [
   ['Eredivisie', 'NED_1_eredivisie', 88],
   ['Primeira Liga', 'POR_1_primeira-liga', 94],
   ['Champions League', 'UEFA_1_champions-league', 2],
-  ['Europa League', null, 3],
-  ['Conference League', null, 848],
-  ['Copa del Rey', null, 143],
   ['Brasileirao', 'BRA_1_serie-a', 71],
-  ['Copa do Brasil', null, 73],
-  ['Argentina', 'ARG_1_primera-division', 128],
-  ['Chile', null, 265],
-  ['Uruguay', null, 268],
-  ['Colombia', null, 239],
-  ['Copa Libertadores', null, 13],
-  ['Copa Sudamericana', null, 11],
   ['MLS', 'USA_1_mls', 253],
-  ['Liga MX', null, 262],
-  ['Saudi Pro League', null, 307],
-  ['J1 League', null, 98],
-  ['K League 1', null, 292],
-  ['Turkish Super Lig', null, 203],
-  ['Belgian Pro League', null, 144],
-  ['Scottish Premiership', null, 179],
-  ['Swiss Super League', null, 207],
-  ['Austrian Bundesliga', null, 218],
-  ['Greek Super League', null, 197],
-  ['Danish Superliga', null, 119],
-  ['Norwegian Eliteserien', null, 103],
-  ['Swedish Allsvenskan', null, 113]
+  ['Argentina', 'ARG_1_primera-division', 128]
 ];
 
 const BASE = 'https://raw.githubusercontent.com/oladeeayo/open-matchday/master/data/';
@@ -41,7 +17,7 @@ const API_BASE = 'https://v3.football.api-sports.io/';
 const REPORT_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const EMPTY_CACHE_MAX_AGE_MS = 10 * 60 * 1000;
 const API_MIN_INTERVAL_MS = 10000; // separa solicitudes para reducir errores por límite de API
-const MIN_PROBABILITY = 60;
+const MIN_PROBABILITY = 50;
 const HISTORY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 function parseCSV(s) {
@@ -501,7 +477,7 @@ async function createCombination(env, body) {
     if (!leg.league || !leg.date || !leg.home || !leg.away)
       throw new Error('Faltan datos de uno de los partidos.');
     if (!Number.isFinite(leg.over25) || leg.over25 < MIN_PROBABILITY || leg.over25 > 100)
-      throw new Error('Solo se aceptan partidos con probabilidad mínima del 60%.');
+      throw new Error('Solo se aceptan partidos con probabilidad mínima del 50%.');
     return { ...leg, status: 'pending', goalsHome: null, goalsAway: null };
   });
   if (new Set(legs.map(x => key(x.league, x.date, x.home, x.away))).size !== legs.length)
@@ -591,7 +567,7 @@ async function build(env) {
   const fixtures = api.fixtures || [];
   const picks = [];
   for (const [league, folder] of LEAGUES) {
-    if (!folder) continue; // solo calendario: no generar picks sin histórico verificado
+    if (league === 'Copa del Rey') continue; // no existe histórico independiente configurado
     const leagueFixtures = fixtures.filter(x => x.league === league);
     if (!leagueFixtures.length) continue;
     try {
@@ -618,7 +594,7 @@ async function build(env) {
   await env.DB.prepare(`INSERT OR REPLACE INTO reports(day,body,created_at) VALUES(?,?,?)`)
     .bind(day, JSON.stringify(report), report.generatedAt).run();
   const message = picks.length ? `Oportunidades virtuales: ${picks.slice(0, 3).map(p => `${p.home} vs ${p.away} (${p.over25}% Más de 2.5)`).join('; ')}`
-    : 'Hoy no hay recomendación que alcance el filtro del 60%.';
+    : 'Hoy no hay recomendación que alcance el filtro del 50%.';
   await env.DB.prepare(`DELETE FROM alerts WHERE day=?`).bind(day).run();
   await env.DB.prepare(`INSERT INTO alerts(day,message,created_at) VALUES(?,?,?)`).bind(day, message, new Date().toISOString()).run();
   return report;
@@ -628,7 +604,7 @@ async function dashboardData(env, day) {
   const reportRow = await env.DB.prepare(`SELECT body FROM reports WHERE day=?`).bind(day).first();
   let report = reportRow ? JSON.parse(reportRow.body) : {
     day, fixtures: [], picks: [], generatedAt: null, source: null,
-    diagnostics: { fixturesCount: 0, qualifiedPicks: 0, minimumProbability: 60, model: 'Poisson' }
+    diagnostics: { fixturesCount: 0, qualifiedPicks: 0, minimumProbability: MIN_PROBABILITY, model: 'Poisson' }
   };
 
   const currentKeys = new Set((report.picks || []).map(p => key(p.league, p.date, p.home, p.away)));
