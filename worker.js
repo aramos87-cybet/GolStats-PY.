@@ -14,8 +14,7 @@ const LEAGUES = [
 
 const BASE = 'https://raw.githubusercontent.com/oladeeayo/open-matchday/master/data/';
 const API_BASE = 'https://v3.football.api-sports.io/';
-const REPORT_MAX_AGE_MS = 30 * 60 * 1000;
-const FIXTURE_CACHE_MAX_AGE_MS = 30 * 60 * 1000;
+const REPORT_MAX_AGE_MS = 30 * 60 * 1000; // renovar el informe cada 30 minutos
 const EMPTY_CACHE_MAX_AGE_MS = 10 * 60 * 1000;
 const API_MIN_INTERVAL_MS = 10000; // separa solicitudes para reducir errores por límite de API
 const MIN_PROBABILITY = 50;
@@ -229,12 +228,12 @@ async function apiFixtures(env, day, force = false) {
     `SELECT body, created_at FROM api_fixtures_cache WHERE day = ?`
   ).bind(day).first();
 
-  if (cached) {
+  if (cached && !force) {
     try {
       const saved = JSON.parse(cached.body);
       const age = Date.now() - Date.parse(cached.created_at);
-      if (!force && Array.isArray(saved) && Number.isFinite(age) && age >= 0 &&
-          (saved.length > 0 ? age < FIXTURE_CACHE_MAX_AGE_MS : age < EMPTY_CACHE_MAX_AGE_MS))
+      if (Array.isArray(saved) && (saved.length > 0 ||
+          (Number.isFinite(age) && age < EMPTY_CACHE_MAX_AGE_MS)))
         return { ok: true, cached: true, fixtures: saved };
     } catch { /* caché inválida: consultar API */ }
   }
@@ -683,8 +682,10 @@ export default {
         refresh = !Number.isFinite(timestamp) || Date.now() - timestamp > REPORT_MAX_AGE_MS;
       }
       if (refresh) {
-        try { await build(env, force); }
-        catch (error) { console.log('Error al actualizar informe:', String(error)); }
+        try {
+          const result = await build(env, force);
+          if (!result || result.stale) console.log('Informe conservado: no se pudo obtener información nueva.');
+        } catch (error) { console.log('Error al actualizar informe:', String(error)); }
       }
       return Response.json(await dashboardData(env, day));
     }
