@@ -686,7 +686,13 @@ export default {
         try { await build(env, { force: forceRefresh }); }
         catch (error) { console.log('Error al actualizar informe:', String(error)); }
       }
-      return Response.json(await dashboardData(env, day));
+      // Liquidar automáticamente resultados oficiales y actualizar las piernas
+      // de las combinadas cada vez que se consulta el panel.
+      let settlement = { ok: false, predictionsSettled: 0, combinationsSettled: 0, datesChecked: 0 };
+      try { settlement = await settleAllPending(env); }
+      catch (error) { console.log('Error en liquidación automática:', String(error)); }
+      const dashboard = await dashboardData(env, day);
+      return Response.json({ ...dashboard, settlement });
     }
 
     if (url.pathname === '/api/performance' && req.method === 'GET') {
