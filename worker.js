@@ -77,12 +77,18 @@ function predict(home, away, results) {
   const la = Math.max(0.25, Math.min(3.5,
     (avg(a.map(x => Number(x.ft_away))) + avg(h.map(x => Number(x.ft_away)))) / 2));
 
-  let under = 0;
-  for (let i = 0; i <= 8; i++) for (let j = 0; j <= 8; j++)
-    if (i + j <= 2) under += poisson(i, lh) * poisson(j, la);
+  let under = 0, homeWin = 0, draw = 0, awayWin = 0, best = { score: '0-0', probability: 0 };
+  for (let i = 0; i <= 8; i++) for (let j = 0; j <= 8; j++) {
+    const probability = poisson(i, lh) * poisson(j, la);
+    if (i + j <= 2) under += probability;
+    if (i > j) homeWin += probability; else if (i === j) draw += probability; else awayWin += probability;
+    if (probability > best.probability) best = { score: `${i}-${j}`, probability };
+  }
 
   return {
     over25: Math.round((1 - under) * 100),
+    homeWin: +(homeWin * 100).toFixed(1), draw: +(draw * 100).toFixed(1), awayWin: +(awayWin * 100).toFixed(1),
+    mostLikelyScore: best.score, exactScoreProbability: +(best.probability * 100).toFixed(1),
     lambdaHome: +lh.toFixed(2), lambdaAway: +la.toFixed(2),
     samplesHome: h.length, samplesAway: a.length,
     model: 'Poisson',
@@ -566,6 +572,7 @@ async function build(env, targetDay = pyDay()) {
 
   const fixtures = api.fixtures || [];
   const picks = [];
+  const enrichedFixtures = new Map();
   for (const [league, folder] of LEAGUES) {
     if (league === 'Copa del Rey') continue; // no existe histórico independiente configurado
     const leagueFixtures = fixtures.filter(x => x.league === league);
@@ -575,6 +582,9 @@ async function build(env, targetDay = pyDay()) {
       const results = await csv(folder, 'results');
       for (const fixture of leagueFixtures) {
         const model = predict(fixture.home, fixture.away, results);
+        if (model) {
+          enrichedFixtures.set(key(league, fixture.date, fixture.home, fixture.away), { ...fixture, ...model });
+        }
         if (model && model.over25 >= MIN_PROBABILITY) {
           const p = { league, ...fixture, ...model, fairOdds: (100 / model.over25).toFixed(2) };
           picks.push(p);
@@ -585,8 +595,9 @@ async function build(env, targetDay = pyDay()) {
   }
 
   picks.sort((a, b) => b.over25 - a.over25);
+  const fixturesWithModel = fixtures.map(f => enrichedFixtures.get(key(f.league, f.date, f.home, f.away)) || f);
   const report = { day, generatedAt: new Date().toISOString(), source: api.cached ? 'API-SPORTS (caché)' : 'API-SPORTS',
-    fixtures, picks: picks.slice(0, 5),
+    fixtures: fixturesWithModel, picks: picks.slice(0, 5),
     diagnostics: { fixturesCount: fixtures.length, qualifiedPicks: picks.length, minimumProbability: MIN_PROBABILITY, model: 'Poisson',
       historicalSource: 'CSV de resultados; calendario verificado por API-SPORTS',
       explanation: picks.length ? 'Estimaciones Poisson con al menos 4 partidos históricos por equipo y calendario oficial.' :
