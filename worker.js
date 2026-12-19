@@ -359,8 +359,9 @@ async function settleAllPending(env) {
   }
 
   const resultsByDay = new Map();
-  // Limitar consultas por ejecución: se priorizan las fechas más recientes.
-  const dates = [...new Set([...targets.values()].map(x => x.date).filter(d => d <= pyDay()))].sort().reverse().slice(0, 2);
+  // Procesar primero las fechas pendientes más antiguas para que ninguna quede bloqueada.
+  // Se limitan a dos por ejecución para respetar el límite de API-SPORTS.
+  const dates = [...new Set([...targets.values()].map(x => x.date).filter(d => d <= pyDay()))].sort().slice(0, 2);
   for (const date of dates) {
     const result = await apiFinalResults(env, date);
     if (result.ok) resultsByDay.set(date, result.fixtures);
@@ -544,6 +545,29 @@ async function getCombinationPerformance(env) {
   return s;
 }
 
+async function getPeriodPerformance(env, days) {
+  const cutoff = new Date(Date.now() - days * 86400000).toISOString();
+  const [predRows, comboRows] = await Promise.all([
+    env.DB.prepare(`SELECT status,COUNT(*) total FROM predictions WHERE settled_at>=? GROUP BY status`).bind(cutoff).all(),
+    env.DB.prepare(`SELECT status,COUNT(*) total FROM combinations WHERE settled_at>=? GROUP BY status`).bind(cutoff).all()
+  ]);
+  const p = { acertados: 0, fallados: 0, evaluados: 0, porcentaje: null };
+  for (const r of predRows.results || []) {
+    if (['acertado','acertados','won'].includes(String(r.status).toLowerCase())) p.acertados += Number(r.total);
+    if (['fallado','fallados','lost'].includes(String(r.status).toLowerCase())) p.fallados += Number(r.total);
+  }
+  p.evaluados = p.acertados + p.fallados;
+  p.porcentaje = p.evaluados ? Math.round(p.acertados / p.evaluados * 100) : null;
+  const c = { ganadas: 0, perdidas: 0, evaluadas: 0, porcentaje: null };
+  for (const r of comboRows.results || []) {
+    if (r.status === 'acertado') c.ganadas += Number(r.total);
+    if (r.status === 'fallado') c.perdidas += Number(r.total);
+  }
+  c.evaluadas = c.ganadas + c.perdidas;
+  c.porcentaje = c.evaluadas ? Math.round(c.ganadas / c.evaluadas * 100) : null;
+  return { days, predictions: p, combinations: c };
+}
+
 async function build(env, { force = false } = {}) {
   await ensureTables(env);
   const day = pyDay();
@@ -602,8 +626,6 @@ async function build(env, { force = false } = {}) {
 }
 
 async function dashboardData(env, day) {
-  // Marcadores oficiales del día: se consultan aparte del calendario de próximos partidos.
-  const officialResults = await apiFinalResults(env, day);
   const reportRow = await env.DB.prepare(`SELECT body FROM reports WHERE day=?`).bind(day).first();
   let report = reportRow ? JSON.parse(reportRow.body) : {
     day, fixtures: [], picks: [], generatedAt: null, source: null,
@@ -642,8 +664,6 @@ async function dashboardData(env, day) {
 
   return {
     ...report,
-    results: officialResults.fixtures || [],
-    resultsStatus: officialResults.ok ? 'ok' : (officialResults.waiting ? 'waiting' : 'unavailable'),
     history: history.results || [],
     currentPredictions: current,
     upcomingPredictions: upcoming,
@@ -690,11 +710,14 @@ export default {
         try { await build(env, { force: forceRefresh }); }
         catch (error) { console.log('Error al actualizar informe:', String(error)); }
       }
+      try { await settleAllPending(env); } catch (error) { console.log('Liquidación automática pendiente:', String(error)); }
       return Response.json(await dashboardData(env, day));
     }
 
     if (url.pathname === '/api/performance' && req.method === 'GET') {
       await ensureTables(env);
+      const days = Number(url.searchParams.get('days'));
+      if ([7, 30].includes(days)) return Response.json(await getPeriodPerformance(env, days));
       return Response.json({ predictions: await getPerformance(env),
         combinations: await getCombinationPerformance(env) });
     }
@@ -741,6 +764,6 @@ export default {
   },
 
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(build(env));
+    ctx.waitUntil((async () => { await build(env); await settleAllPending(env); })());
   }
 };
