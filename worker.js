@@ -114,6 +114,17 @@ function key(league, date, home, away) {
 }
 
 async function ensureTables(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS app_users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL, password_salt TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS app_sessions (
+    token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL,
+    expires_at TEXT NOT NULL, created_at TEXT NOT NULL,
+    FOREIGN KEY(user_id) REFERENCES app_users(id) ON DELETE CASCADE
+  )`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_app_sessions_expiry ON app_sessions(expires_at)`).run();
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS predictions (
     id INTEGER PRIMARY KEY AUTOINCREMENT, match_key TEXT NOT NULL UNIQUE,
     day TEXT NOT NULL, league TEXT NOT NULL, match_date TEXT NOT NULL,
@@ -683,9 +694,69 @@ async function sportsStatus(env) {
   catch { return Response.json({ ok: null, cached: false, message: 'Estado guardado no válido.' }); }
 }
 
+const json = (data, status=200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
+const bytesToHex = bytes => [...new Uint8Array(bytes)].map(b => b.toString(16).padStart(2,'0')).join('');
+const randomHex = (n=32) => { const b=new Uint8Array(n); crypto.getRandomValues(b); return bytesToHex(b); };
+async function digestHex(value) { return bytesToHex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))); }
+async function passwordHash(password, salt) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name:'PBKDF2', salt:new TextEncoder().encode(salt), iterations:120000, hash:'SHA-256' }, key, 256);
+  return bytesToHex(bits);
+}
+async function authUser(req, env) {
+  const token=(req.headers.get('authorization')||'').replace(/^Bearer\s+/i,'');
+  if (!token) return null;
+  const hash=await digestHex(token);
+  const row=await env.DB.prepare(`SELECT u.id,u.username FROM app_sessions s JOIN app_users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?`).bind(hash,new Date().toISOString()).first();
+  return row || null;
+}
+async function authRoute(req, env, path) {
+  await ensureTables(env);
+  if (path==='/api/auth/register' && req.method==='POST') {
+    let body; try { body=await req.json(); } catch { return json({error:'Datos no válidos.'},400); }
+    const username=String(body.username||'').trim().toLowerCase();
+    const password=String(body.password||'');
+    if (!/^[a-z0-9_]{4,24}$/.test(username)) return json({error:'El usuario debe tener entre 4 y 24 caracteres: letras, números o guion bajo.'},400);
+    if (password.length<10 || password.length>128) return json({error:'La contraseña debe tener entre 10 y 128 caracteres.'},400);
+    const count=await env.DB.prepare('SELECT COUNT(*) n FROM app_users').first();
+    if (Number(count?.n||0)>=100) return json({error:'Se alcanzó el máximo de cuentas habilitadas.'},403);
+    const salt=randomHex(16), hash=await passwordHash(password,salt), now=new Date().toISOString();
+    try { await env.DB.prepare('INSERT INTO app_users(username,password_hash,password_salt,created_at) VALUES(?,?,?,?)').bind(username,hash,salt,now).run(); }
+    catch { return json({error:'Ese nombre de usuario ya está registrado.'},409); }
+    return await createSession(env, username);
+  }
+  if (path==='/api/auth/login' && req.method==='POST') {
+    let body; try { body=await req.json(); } catch { return json({error:'Datos no válidos.'},400); }
+    const username=String(body.username||'').trim().toLowerCase(), password=String(body.password||'');
+    const row=await env.DB.prepare('SELECT username,password_hash,password_salt FROM app_users WHERE username=?').bind(username).first();
+    if (!row || !password || await passwordHash(password,row.password_salt)!==row.password_hash) return json({error:'Usuario o contraseña incorrectos.'},401);
+    return await createSession(env,username);
+  }
+  if (path==='/api/auth/me' && req.method==='GET') {
+    const user=await authUser(req,env); return user?json({ok:true,user}):json({error:'Sesión no válida.'},401);
+  }
+  if (path==='/api/auth/logout' && req.method==='POST') {
+    const token=(req.headers.get('authorization')||'').replace(/^Bearer\s+/i,'');
+    if(token) await env.DB.prepare('DELETE FROM app_sessions WHERE token_hash=?').bind(await digestHex(token)).run();
+    return json({ok:true});
+  }
+  return json({error:'Ruta no disponible.'},404);
+}
+async function createSession(env, username) {
+  const token=randomHex(32), now=new Date(), expires=new Date(now.getTime()+30*86400000).toISOString();
+  const user=await env.DB.prepare('SELECT id,username FROM app_users WHERE username=?').bind(username).first();
+  await env.DB.prepare('INSERT INTO app_sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)').bind(await digestHex(token),user.id,expires,now.toISOString()).run();
+  return json({ok:true,token,expiresAt:expires,user});
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
+    if (url.pathname.startsWith('/api/auth/')) return authRoute(req, env, url.pathname);
+    if (url.pathname.startsWith('/api/')) {
+      await ensureTables(env);
+      if (!(await authUser(req, env))) return json({ error: 'Iniciá sesión para continuar.' }, 401);
+    }
     if (url.pathname === '/api/sports-status' && req.method === 'GET') return sportsStatus(env);
     if (url.pathname === '/api/catalogs' && req.method === 'GET') {
       await ensureTables(env);
