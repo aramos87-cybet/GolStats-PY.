@@ -710,8 +710,21 @@ async function authUser(req, env) {
   const row=await env.DB.prepare(`SELECT u.id,u.username FROM app_sessions s JOIN app_users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?`).bind(hash,new Date().toISOString()).first();
   return row || null;
 }
+async function ensureAuthTables(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS app_users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL, password_salt TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS app_sessions (
+    token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL,
+    expires_at TEXT NOT NULL, created_at TEXT NOT NULL,
+    FOREIGN KEY(user_id) REFERENCES app_users(id) ON DELETE CASCADE
+  )`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_app_sessions_expiry ON app_sessions(expires_at)`).run();
+}
 async function authRoute(req, env, path) {
-  await ensureTables(env);
+  await ensureAuthTables(env);
   if (path==='/api/auth/register' && req.method==='POST') {
     let body; try { body=await req.json(); } catch { return json({error:'Datos no válidos.'},400); }
     const username=String(body.username||'').trim().toLowerCase();
@@ -752,7 +765,13 @@ async function createSession(env, username) {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (url.pathname.startsWith('/api/auth/')) return authRoute(req, env, url.pathname);
+    if (url.pathname.startsWith('/api/auth/')) {
+      try { return await authRoute(req, env, url.pathname); }
+      catch (error) {
+        console.error('AUTH_ROUTE_ERROR', error && error.stack ? error.stack : String(error));
+        return Response.json({ error: 'Error interno de autenticación. Revisá los Logs de Cloudflare.', detail: String(error && error.message || error) }, { status: 500, headers: { 'Cache-Control': 'no-store' } });
+      }
+    }
     if (url.pathname.startsWith('/api/')) {
       await ensureTables(env);
       if (!(await authUser(req, env))) return json({ error: 'Iniciá sesión para continuar.' }, 401);
