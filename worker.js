@@ -125,6 +125,10 @@ async function ensureTables(env) {
     FOREIGN KEY(user_id) REFERENCES app_users(id) ON DELETE CASCADE
   )`).run();
   await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_app_sessions_expiry ON app_sessions(expires_at)`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS app_invite_pins (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, pin_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL, consumed_at TEXT, consumed_by INTEGER
+  )`).run();
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS predictions (
     id INTEGER PRIMARY KEY AUTOINCREMENT, match_key TEXT NOT NULL UNIQUE,
     day TEXT NOT NULL, league TEXT NOT NULL, match_date TEXT NOT NULL,
@@ -712,16 +716,43 @@ async function authUser(req, env) {
 }
 async function authRoute(req, env, path) {
   await ensureTables(env);
+  // El administrador genera PIN de invitación; nunca se expone ADMIN_TOKEN al navegador.
+  if (path==='/api/auth/admin/pins' && req.method==='POST') {
+    if (!env.ADMIN_TOKEN || req.headers.get('authorization') !== `Bearer ${env.ADMIN_TOKEN}`)
+      return json({error:'No autorizado.'},401);
+    let body; try { body=await req.json(); } catch { return json({error:'Datos no válidos.'},400); }
+    const quantity=Math.max(1,Math.min(50,Number(body.quantity)||1));
+    const created=[]; const now=new Date().toISOString();
+    for(let i=0;i<quantity;i++) {
+      const pin=String(crypto.getRandomValues(new Uint32Array(1))[0] % 100000000).padStart(8,'0');
+      const pinHash=await digestHex(pin);
+      try { await env.DB.prepare('INSERT INTO app_invite_pins(pin_hash,created_at) VALUES(?,?)').bind(pinHash,now).run(); created.push(pin); }
+      catch { i--; }
+    }
+    return json({ok:true,pins:created,message:'Guardá estos PIN: se muestran una sola vez.'});
+  }
   if (path==='/api/auth/register' && req.method==='POST') {
     let body; try { body=await req.json(); } catch { return json({error:'Datos no válidos.'},400); }
     const username=String(body.username||'').trim().toLowerCase();
     const password=String(body.password||'');
+    const pin=String(body.pin||'').trim();
     if (!/^[a-z0-9_]{4,24}$/.test(username)) return json({error:'El usuario debe tener entre 4 y 24 caracteres: letras, números o guion bajo.'},400);
     if (password.length<10 || password.length>128) return json({error:'La contraseña debe tener entre 10 y 128 caracteres.'},400);
+    if (!/^\d{8}$/.test(pin)) return json({error:'Ingresá el PIN único de 8 dígitos proporcionado por el administrador.'},400);
+    const existing=await env.DB.prepare('SELECT id FROM app_users WHERE username=?').bind(username).first();
+    if (existing) return json({error:'Ese nombre de usuario ya está registrado.'},409);
+    const pinHash=await digestHex(pin);
+    const pinRow=await env.DB.prepare('SELECT id FROM app_invite_pins WHERE pin_hash=? AND consumed_at IS NULL').bind(pinHash).first();
+    if (!pinRow) return json({error:'PIN inválido, vencido o ya utilizado. Solicitá otro al administrador.'},403);
     const count=await env.DB.prepare('SELECT COUNT(*) n FROM app_users').first();
     if (Number(count?.n||0)>=100) return json({error:'Se alcanzó el máximo de cuentas habilitadas.'},403);
     const salt=randomHex(16), hash=await passwordHash(password,salt), now=new Date().toISOString();
-    try { await env.DB.prepare('INSERT INTO app_users(username,password_hash,password_salt,created_at) VALUES(?,?,?,?)').bind(username,hash,salt,now).run(); }
+    const consumed=await env.DB.prepare('UPDATE app_invite_pins SET consumed_at=? WHERE id=? AND consumed_at IS NULL').bind(now,pinRow.id).run();
+    if (!consumed.meta || consumed.meta.changes!==1) return json({error:'Este PIN ya fue utilizado. Solicitá otro al administrador.'},403);
+    try {
+      await env.DB.prepare('INSERT INTO app_users(username,password_hash,password_salt,created_at) VALUES(?,?,?,?)').bind(username,hash,salt,now).run();
+      await env.DB.prepare('UPDATE app_invite_pins SET consumed_by=(SELECT id FROM app_users WHERE username=?) WHERE id=?').bind(username,pinRow.id).run();
+    }
     catch { return json({error:'Ese nombre de usuario ya está registrado.'},409); }
     return await createSession(env, username);
   }
