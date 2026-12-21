@@ -299,6 +299,7 @@ async function apiFixtures(env, day, { force = false } = {}) {
 
 // Resultados oficiales de API-SPORTS. Caché breve para evitar consumir cuota en cada visita.
 const FINAL_STATUSES = new Set(['FT', 'AET', 'PEN']);
+const VOID_STATUSES = new Set(['SUSP', 'CANC', 'ABD', 'AWD', 'WO']);
 const RESULT_CACHE_MS = 10 * 60 * 1000;
 
 async function apiFinalResults(env, day) {
@@ -326,13 +327,13 @@ async function apiFinalResults(env, day) {
     }
     const leagueMap = new Map(LEAGUES.map(([name, , id]) => [Number(id), name]));
     const fixtures = (Array.isArray(data.response) ? data.response : [])
-      .filter(x => leagueMap.has(Number(x.league?.id)) && FINAL_STATUSES.has(x.fixture?.status?.short))
-      .filter(x => Number.isInteger(x.goals?.home) && Number.isInteger(x.goals?.away))
+      .filter(x => leagueMap.has(Number(x.league?.id)) && (FINAL_STATUSES.has(x.fixture?.status?.short) || VOID_STATUSES.has(x.fixture?.status?.short)))
+      .filter(x => VOID_STATUSES.has(x.fixture?.status?.short) || (Number.isInteger(x.goals?.home) && Number.isInteger(x.goals?.away)))
       .map(x => ({
         league: leagueMap.get(Number(x.league.id)),
         date: x.fixture?.date ? localDate(x.fixture.date) : day,
         home: x.teams?.home?.name || '', away: x.teams?.away?.name || '',
-        goalsHome: x.goals.home, goalsAway: x.goals.away,
+        goalsHome: x.goals?.home ?? null, goalsAway: x.goals?.away ?? null,
         fixtureId: x.fixture?.id || null, status: x.fixture?.status?.short || ''
       })).filter(x => x.home && x.away && x.date === day);
     const now = new Date().toISOString();
@@ -347,51 +348,50 @@ async function apiFinalResults(env, day) {
 
 async function settleAllPending(env) {
   await ensureTables(env);
-  const predRows = await env.DB.prepare(
-    `SELECT id,league,match_date,home,away FROM predictions WHERE status='pending'`
-  ).all();
-  const comboRows = await env.DB.prepare(
-    `SELECT id,legs FROM combinations WHERE status='pending'`
-  ).all();
+  const predRows = await env.DB.prepare(`SELECT id,league,match_date,home,away FROM predictions WHERE status='pending'`).all();
+  const comboRows = await env.DB.prepare(`SELECT id,legs FROM combinations WHERE status='pending'`).all();
   const pendingPredictions = predRows.results || [];
   const pendingCombinations = comboRows.results || [];
   const targets = new Map();
-  const addTarget = (league, date, home, away, ref) => {
+  const addTarget = (league, date, home, away) => {
     if (!league || !date || !home || !away) return;
     const k = `${league}|${date}`;
-    if (!targets.has(k)) targets.set(k, { league, date, matches: [] });
-    targets.get(k).matches.push({ home, away, ref });
+    if (!targets.has(k)) targets.set(k, { league, date });
   };
-  for (const p of pendingPredictions) addTarget(p.league, p.match_date, p.home, p.away, p);
+  for (const p of pendingPredictions) addTarget(p.league, p.match_date, p.home, p.away);
   const parsedCombinations = [];
   for (const row of pendingCombinations) {
     try {
       const legs = JSON.parse(row.legs).map(normalizeLeg);
       parsedCombinations.push({ row, legs });
-      for (const leg of legs) if (leg.status === 'pending')
-        addTarget(leg.league, leg.date, leg.home, leg.away, null);
+      for (const leg of legs) if (leg.status === 'pending') addTarget(leg.league, leg.date, leg.home, leg.away);
     } catch (error) { console.log('Combinación inválida', row.id, String(error)); }
   }
 
+  const today = pyDay();
+  const dates = [...new Set([...targets.values()].map(x => x.date).filter(d => d <= today))].sort().reverse();
   const resultsByDay = new Map();
-  // Procesar primero las fechas pendientes más antiguas para que ninguna quede bloqueada.
-  // Se limitan a dos por ejecución para respetar el límite de API-SPORTS.
-  const dates = [...new Set([...targets.values()].map(x => x.date).filter(d => d <= pyDay()))].sort().slice(0, 2);
+  // La fecha más reciente se prioriza para que el historial actual no quede bloqueado por fechas antiguas.
+  // Las demás fechas se procesan en ejecuciones posteriores si el límite de API impide consultarlas.
   for (const date of dates) {
     const result = await apiFinalResults(env, date);
     if (result.ok) resultsByDay.set(date, result.fixtures);
+    if (result.waiting) break;
+    if (!result.cached) break; // una consulta nueva por ejecución respeta el intervalo de API-SPORTS
   }
   let predictionsSettled = 0, combinationsSettled = 0;
   const findResult = (league, date, home, away) => (resultsByDay.get(date) || []).find(x =>
     x.league === league && normalizeTeamName(x.home) === normalizeTeamName(home) &&
     normalizeTeamName(x.away) === normalizeTeamName(away));
+  const resultStatus = r => VOID_STATUSES.has(r.status) ? 'anulado' :
+    (FINAL_STATUSES.has(r.status) && Number.isInteger(r.goalsHome) && Number.isInteger(r.goalsAway)
+      ? (r.goalsHome + r.goalsAway >= 3 ? 'acertado' : 'fallado') : null);
 
   for (const p of pendingPredictions) {
     const r = findResult(p.league, p.match_date, p.home, p.away);
-    if (!r) continue;
-    const status = r.goalsHome + r.goalsAway >= 3 ? 'acertado' : 'fallado';
-    const update = await env.DB.prepare(`UPDATE predictions SET status=?,goals_home=?,goals_away=?,settled_at=?
-      WHERE id=? AND status='pending'`)
+    const status = r && resultStatus(r);
+    if (!status) continue;
+    const update = await env.DB.prepare(`UPDATE predictions SET status=?,goals_home=?,goals_away=?,settled_at=? WHERE id=? AND status='pending'`)
       .bind(status, r.goalsHome, r.goalsAway, new Date().toISOString(), p.id).run();
     predictionsSettled += update.meta?.changes || 0;
   }
@@ -401,24 +401,25 @@ async function settleAllPending(env) {
     for (const leg of item.legs) {
       if (leg.status !== 'pending') continue;
       const r = findResult(leg.league, leg.date, leg.home, leg.away);
-      if (!r) continue;
+      const status = r && resultStatus(r);
+      if (!status) continue;
+      leg.status = status;
       leg.goalsHome = r.goalsHome;
       leg.goalsAway = r.goalsAway;
-      leg.status = r.goalsHome + r.goalsAway >= 3 ? 'acertado' : 'fallado';
       changed = true;
     }
-    const failed = item.legs.some(x => x.status === 'fallado');
-    const complete = item.legs.length > 0 && item.legs.every(x => ['acertado', 'fallado'].includes(x.status));
-    const status = failed ? 'fallado' : complete ? 'acertado' : 'pending';
+    const active = item.legs.filter(x => x.status !== 'anulado');
+    const failed = active.some(x => x.status === 'fallado');
+    const complete = active.length > 0 && active.every(x => x.status === 'acertado' || x.status === 'fallado');
+    const allVoided = item.legs.length > 0 && active.length === 0;
+    const status = failed ? 'fallado' : allVoided ? 'anulada' : complete ? 'acertado' : 'pending';
     if (!changed && status === 'pending') continue;
     const now = new Date().toISOString();
-    const update = await env.DB.prepare(`UPDATE combinations SET legs=?,status=?,
-      settled_at=CASE WHEN ?='pending' THEN NULL ELSE COALESCE(settled_at,?) END
-      WHERE id=? AND status='pending'`)
+    const update = await env.DB.prepare(`UPDATE combinations SET legs=?,status=?,settled_at=CASE WHEN ?='pending' THEN NULL ELSE COALESCE(settled_at,?) END WHERE id=? AND status='pending'`)
       .bind(JSON.stringify(item.legs), status, status, now, item.row.id).run();
     combinationsSettled += update.meta?.changes || 0;
   }
-  return { ok: true, predictionsSettled, combinationsSettled, datesChecked: dates.length };
+  return { ok: true, predictionsSettled, combinationsSettled, datesChecked: resultsByDay.size, datesWaiting: Math.max(0, dates.length - resultsByDay.size) };
 }
 
 async function savePrediction(env, p, day) {
@@ -526,17 +527,17 @@ async function getCombinations(env) {
 }
 
 async function getPerformance(env) {
-  const result = await env.DB.prepare(`SELECT category,status,COUNT(*) total
-    FROM predictions GROUP BY category,status`).all();
+  const result = await env.DB.prepare(`SELECT category,status,COUNT(*) total FROM predictions GROUP BY category,status`).all();
   const stats = {
-    conservadora: { acertados: 0, fallados: 0, pendientes: 0, porcentaje: null, evaluados: 0 },
-    mayor_riesgo: { acertados: 0, fallados: 0, pendientes: 0, porcentaje: null, evaluados: 0 }
+    conservadora: { acertados: 0, fallados: 0, anulados: 0, pendientes: 0, porcentaje: null, evaluados: 0 },
+    mayor_riesgo: { acertados: 0, fallados: 0, anulados: 0, pendientes: 0, porcentaje: null, evaluados: 0 }
   };
   for (const row of result.results || []) {
     const s = stats[row.category]; if (!s) continue;
     const status = String(row.status).toLowerCase(), n = Number(row.total);
-    if (['acertado', 'acertados', 'won'].includes(status)) s.acertados += n;
-    else if (['fallado', 'fallados', 'lost'].includes(status)) s.fallados += n;
+    if (['acertado','acertados','won'].includes(status)) s.acertados += n;
+    else if (['fallado','fallados','lost'].includes(status)) s.fallados += n;
+    else if (status === 'anulado') s.anulados += n;
     else s.pendientes += n;
   }
   for (const s of Object.values(stats)) {
@@ -548,11 +549,12 @@ async function getPerformance(env) {
 
 async function getCombinationPerformance(env) {
   const result = await env.DB.prepare(`SELECT status,COUNT(*) total FROM combinations GROUP BY status`).all();
-  const s = { acertadas: 0, falladas: 0, pendientes: 0, evaluadas: 0, porcentaje: null, total: 0 };
+  const s = { acertadas: 0, falladas: 0, anuladas: 0, pendientes: 0, evaluadas: 0, porcentaje: null, total: 0 };
   for (const row of result.results || []) {
     const n = Number(row.total); s.total += n;
     if (row.status === 'acertado') s.acertadas += n;
     else if (row.status === 'fallado') s.falladas += n;
+    else if (row.status === 'anulada') s.anuladas += n;
     else s.pendientes += n;
   }
   s.evaluadas = s.acertadas + s.falladas;
@@ -566,17 +568,20 @@ async function getPeriodPerformance(env, days) {
     env.DB.prepare(`SELECT status,COUNT(*) total FROM predictions WHERE settled_at>=? GROUP BY status`).bind(cutoff).all(),
     env.DB.prepare(`SELECT status,COUNT(*) total FROM combinations WHERE settled_at>=? GROUP BY status`).bind(cutoff).all()
   ]);
-  const p = { acertados: 0, fallados: 0, evaluados: 0, porcentaje: null };
+  const p = { acertados: 0, fallados: 0, anulados: 0, evaluados: 0, porcentaje: null };
   for (const r of predRows.results || []) {
-    if (['acertado','acertados','won'].includes(String(r.status).toLowerCase())) p.acertados += Number(r.total);
-    if (['fallado','fallados','lost'].includes(String(r.status).toLowerCase())) p.fallados += Number(r.total);
+    const status = String(r.status).toLowerCase(), n = Number(r.total);
+    if (['acertado','acertados','won'].includes(status)) p.acertados += n;
+    else if (['fallado','fallados','lost'].includes(status)) p.fallados += n;
+    else if (status === 'anulado') p.anulados += n;
   }
   p.evaluados = p.acertados + p.fallados;
   p.porcentaje = p.evaluados ? Math.round(p.acertados / p.evaluados * 100) : null;
-  const c = { ganadas: 0, perdidas: 0, evaluadas: 0, porcentaje: null };
+  const c = { ganadas: 0, perdidas: 0, anuladas: 0, evaluadas: 0, porcentaje: null };
   for (const r of comboRows.results || []) {
     if (r.status === 'acertado') c.ganadas += Number(r.total);
     if (r.status === 'fallado') c.perdidas += Number(r.total);
+    if (r.status === 'anulada') c.anuladas += Number(r.total);
   }
   c.evaluadas = c.ganadas + c.perdidas;
   c.porcentaje = c.evaluadas ? Math.round(c.ganadas / c.evaluadas * 100) : null;
@@ -670,7 +675,7 @@ async function dashboardData(env, day) {
   const overdue = all.filter(p => p.match_date < day && p.status === 'pending')
     .slice(0, 50).map(mapPrediction);
 
-  const settled = all.filter(p => ['acertado', 'fallado'].includes(p.status))
+  const settled = all.filter(p => ['acertado', 'fallado', 'anulado'].includes(p.status))
     .slice(0, 50).map(mapPrediction);
 
   const history = await env.DB.prepare(`SELECT a.day,a.message FROM alerts a
