@@ -59,6 +59,21 @@ function normalizeTeamName(value) {
     .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
 }
 
+// Tolera diferencias habituales de escritura entre la app y API-SPORTS
+// (FC, CF, AFC, SC, "The", puntuación y acentos), sin unir equipos ambiguos.
+function comparableTeamName(value) {
+  return normalizeTeamName(value).split(' ')
+    .filter(part => !['fc', 'cf', 'afc', 'sc', 'club', 'the'].includes(part))
+    .join(' ');
+}
+function sameTeamName(a, b) {
+  const x = comparableTeamName(a), y = comparableTeamName(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  // Permite prefijos/sufijos de reserva solo cuando el nombre completo queda contenido.
+  return x.length >= 6 && y.length >= 6 && (x.startsWith(y + ' ') || y.startsWith(x + ' '));
+}
+
 function validScore(x) {
   return x.ft_home !== '' && x.ft_away !== '' &&
     Number.isFinite(Number(x.ft_home)) && Number.isFinite(Number(x.ft_away));
@@ -300,7 +315,7 @@ async function apiFixtures(env, day, { force = false } = {}) {
 // Resultados oficiales de API-SPORTS. Caché breve para evitar consumir cuota en cada visita.
 const FINAL_STATUSES = new Set(['FT', 'AET', 'PEN']);
 const VOID_STATUSES = new Set(['SUSP', 'CANC', 'ABD', 'AWD', 'WO']);
-const RESULT_CACHE_MS = 10 * 60 * 1000;
+const RESULT_CACHE_MS = 5 * 60 * 1000;
 
 async function apiFinalResults(env, day) {
   if (!env.API_SPORTS_KEY) return { ok: false, fixtures: [] };
@@ -380,9 +395,15 @@ async function settleAllPending(env) {
     if (!result.cached) break; // una consulta nueva por ejecución respeta el intervalo de API-SPORTS
   }
   let predictionsSettled = 0, combinationsSettled = 0;
-  const findResult = (league, date, home, away) => (resultsByDay.get(date) || []).find(x =>
-    x.league === league && normalizeTeamName(x.home) === normalizeTeamName(home) &&
-    normalizeTeamName(x.away) === normalizeTeamName(away));
+  const findResult = (league, date, home, away) => {
+    const candidates = (resultsByDay.get(date) || []).filter(x => x.league === league);
+    const exact = candidates.find(x => normalizeTeamName(x.home) === normalizeTeamName(home) &&
+      normalizeTeamName(x.away) === normalizeTeamName(away));
+    if (exact) return exact;
+    const near = candidates.filter(x => sameTeamName(x.home, home) && sameTeamName(x.away, away));
+    // Si hay más de una coincidencia posible, no liquida para evitar asignar otro partido.
+    return near.length === 1 ? near[0] : null;
+  };
   const resultStatus = r => VOID_STATUSES.has(r.status) ? 'anulado' :
     (FINAL_STATUSES.has(r.status) && Number.isInteger(r.goalsHome) && Number.isInteger(r.goalsAway)
       ? (r.goalsHome + r.goalsAway >= 3 ? 'acertado' : 'fallado') : null);
